@@ -7,7 +7,8 @@
 import "./lib/ts-esm-hooks.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { buildHilbertScope, revokeGroupAccess, scopeAuthAttributes } from "../agent/lib/hilbert-scope.ts";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -24,7 +25,7 @@ const cardPath = (slug: string): string => join(VAULT, "cards", `${slug}.md`);
 writeFileSync(cardPath("ivan"), card("Иван Петров", "Подрядчик по монтажу."));
 writeFileSync(cardPath("olga"), card("Ольга Смирнова", "Продюсер студии."));
 
-const { searchMemory, cacheStats } =
+const { searchMemory, cacheStats, resolveAuthorizedSearchRoots } =
   await import("../agent/tools/memory_search.ts");
 
 test("первый вызов читает карточки и собирает индекс, второй — нет", async () => {
@@ -245,4 +246,73 @@ test("узкий scope не выбрасывает из кэша карточк�
   await searchMemory({ query: "монтаж", scope: ["cards"] });
   assert.equal(cacheStats.fileReads - repeat.fileReads, 0);
   assert.equal(cacheStats.indexBuilds - repeat.indexBuilds, 0);
+});
+
+test("live grants, projection prefixes, CORE and owner metadata remain isolated across warm search calls", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hilbert-cache-"));
+  const vault = join(root, "vault");
+  const group = join(root, "scopes", "group--3");
+  const guest = join(root, "scopes", "dm-2");
+  const previous = process.env;
+  process.env = { HILBERT_ENABLED: "1", OWNER_USER_ID: "1", TELEGRAM_ALLOWED_USER_IDS: "1,2",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-3,-4,-5", ASSISTANT_DATA_DIR: root, ASSISTANT_VAULT_DIR: vault };
+  t.after(() => { process.env = previous; rmSync(root, { recursive: true, force: true }); });
+  for (const [dir, word] of [[vault, "BrightQuartz"], [group, "RiverQuartz"], [guest, "MistyQuartz"]]) {
+    mkdirSync(join(dir, "cards"), { recursive: true });
+    writeFileSync(join(dir, "cards", "seed.md"), card("Seed", word));
+    writeFileSync(join(dir, "cards", "extra.md"), card("Extra", "Unrelated"));
+    writeFileSync(join(dir, "CORE.md"), `# Facts\n- ${word}Core\n`);
+  }
+  symlinkSync(guest, join(root, "scopes", "group--4"));
+  symlinkSync(join(guest, "cards"), join(vault, "outside"));
+  symlinkSync(join(vault, "cards"), join(group, "outside"));
+  symlinkSync(join(vault, "cards", "seed.md"), join(group, "cards", "alias.md"));
+  mkdirSync(join(vault, ".graph"));
+  mkdirSync(join(vault, ".index"));
+  process.env.ASSISTANT_GRAPH_PATH = join(vault, ".graph", "vault-graph.json");
+  writeFileSync(process.env.ASSISTANT_GRAPH_PATH, JSON.stringify({ nodes: {
+    "cards/seed": { outgoing: ["cards/extra"] }, "cards/extra": { incoming: ["cards/seed"] },
+  } }));
+  writeFileSync(join(vault, ".index", "embeddings.json"), JSON.stringify({ vectors: { "cards/extra.md": [1, 0] } }));
+  const auth = (chat: string, user: string) => {
+    const grouped = chat.startsWith("-");
+    const issuer = grouped ? `telegram:${chat}` : "telegram";
+    const scope = buildHilbertScope(grouped ? "group" : user === "1" ? "owner" : "guest_dm", chat, user);
+    const current = { authenticator: "telegram-webhook", issuer, principalType: "user", principalId: `${issuer}:${user}`,
+      attributes: { ...scopeAuthAttributes(scope), chat_type: grouped ? "group" : "private", chat_id: chat, user_id: user } };
+    return { current, initiator: current };
+  };
+  const owner = auth("1", "1"), factory = auth("-3", "1"), visitor = auth("2", "2");
+  const search = (who: typeof owner, query: string, scope?: string[]) =>
+    searchMemory({ query, scope }, { session: { auth: who } });
+  const files = async (who: typeof owner, query: string, scope?: string[]) =>
+    (await search(who, query, scope)).hits.map((hit) => hit.file).sort();
+  assert.deepEqual(resolveAuthorizedSearchRoots(owner), [
+    { root: vault, realRoot: vault, prefix: "", writable: true },
+    { root: group, realRoot: group, prefix: "factory-group:-3/", writable: false },
+  ]);
+  assert.equal(resolveAuthorizedSearchRoots(auth("-4", "2")), null);
+  assert.equal(resolveAuthorizedSearchRoots(null), null);
+  const local = ["CORE.md", "cards/seed.md"];
+  const projected = local.map((file) => "factory-group:-3/" + file);
+  for (const who of [factory, owner, factory, owner])
+    assert.deepEqual(await files(who, "RiverQuartz"), who === owner ? projected : local);
+  assert.deepEqual(await files(visitor, "MistyQuartz"), local);
+  assert.deepEqual(await files(owner, "MistyQuartz"), []);
+  assert.deepEqual(await files(owner, "MistyQuartz", ["outside"]), []);
+  assert.deepEqual(await files(factory, "BrightQuartz", ["outside", "../../vault", join(vault, "cards")]), []);
+  assert.deepEqual(await files(factory, "BrightQuartz"), []);
+  assert.deepEqual(await files(owner, "BrightQuartz"), ["cards/extra.md", "cards/seed.md"]);
+  const requests = t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ embedding: [1, 0] }] }));
+  process.env.MEMORY_SEARCH_MODE = "hybrid";
+  process.env.MEMORY_EMBED_URL = "https://embed.invalid";
+  assert.equal((await search(owner, "BrightQuartz")).engine, "hybrid-rrf");
+  assert.deepEqual(await files(factory, "RiverQuartz"), local);
+  assert.deepEqual(await files(visitor, "MistyQuartz"), local);
+  assert.equal(requests.mock.callCount(), 1);
+  delete process.env.MEMORY_SEARCH_MODE;
+  assert.deepEqual(await files(owner, "RiverQuartz"), projected);
+  assert.ok(revokeGroupAccess("-3"));
+  assert.deepEqual(await files(owner, "RiverQuartz"), []);
+  assert.deepEqual(await search(factory, "RiverQuartz"), { ok: false, error: "unauthorized_scope", count: 0, hits: [] });
 });
