@@ -436,7 +436,11 @@ function isPrimaryBot(p: AuthPrincipal, env: NodeJS.ProcessEnv): boolean {
 }
 
 // Reconstruct authority and paths from the live registry, never from a claimed role or vault.
-function telegramScope(p: AuthPrincipal, env: NodeJS.ProcessEnv): HilbertScope | null {
+function telegramScope(
+  p: AuthPrincipal,
+  env: NodeJS.ProcessEnv,
+  allowLegacyInitiator = false,
+): HilbertScope | null {
   const a = p.attributes;
   const chatId = readAttr(p, "chat_id"), userId = readAttr(p, "user_id");
   const chatType = readAttr(p, "chat_type");
@@ -455,23 +459,32 @@ function telegramScope(p: AuthPrincipal, env: NodeJS.ProcessEnv): HilbertScope |
     chatId, chatType, userId, requireApprovedGroup: true,
     isBot: p.principalType === "service", botId: readAttr(p, "bot_id"),
   }, env);
-  if (!scope || a.hilbert_role !== scope.role || a.hilbert_delivery_audience !== scope.deliveryAudience) return null;
+  const legacyInitiator =
+    allowLegacyInitiator &&
+    !("hilbert_action_principal" in a) &&
+    !("hilbert_delivery_audience" in a);
+  if (!scope || a.hilbert_role !== scope.role ||
+      (!legacyInitiator && a.hilbert_delivery_audience !== scope.deliveryAudience)) return null;
   const expected = scopeAuthAttributes(scope);
   for (const key of Object.keys(a)) {
     if (key.startsWith("hilbert_") && key !== "hilbert_action_principal" &&
         (!Object.hasOwn(expected, key) || a[key] !== expected[key])) return null;
   }
   // A colleague route can only attenuate a human owner's group turn, never elevate it.
-  if (a.hilbert_action_principal !== scope.actionPrincipal &&
+  if (!legacyInitiator && a.hilbert_action_principal !== scope.actionPrincipal &&
       !(group && a.hilbert_action_principal === "owner" && p.principalType === "user" &&
         isOwnerUserId(userId, env) && !isPrimaryBot(p, env) && env.HILBERT_SANDBOX_SCOPED_AUTH !== "1")) return null;
   return scope;
 }
 
-function verifiedPrincipal(p: AuthPrincipal, env: NodeJS.ProcessEnv): HilbertScope | null {
+function verifiedPrincipal(
+  p: AuthPrincipal,
+  env: NodeJS.ProcessEnv,
+  allowLegacyInitiator = false,
+): HilbertScope | null {
   const a = p.attributes;
   if (!a || typeof a !== "object" || Array.isArray(a)) return null;
-  if (p.authenticator === "telegram-webhook") return telegramScope(p, env);
+  if (p.authenticator === "telegram-webhook") return telegramScope(p, env, allowLegacyInitiator);
   if (p.authenticator !== "iva-bearer" || p.principalType !== "service" ||
       p.principalId !== "iva-internal-client" || env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return null;
   const keys = Object.keys(a);
@@ -490,8 +503,10 @@ export function resolveVerifiedScopeFromAuth(auth: Auth, env = process.env): Hil
   const scope = verifiedPrincipal(p, env);
   const initial = auth?.initiator;
   // Different people can speak in the same group session. The audience cannot change.
+  // Pre-0.3.2 persisted initiators omit both split attributes; allow that only when a
+  // fully verified current principal matches the exact same scopeId.
   if (scope && initial && initial !== p && (initial.authenticator !== p.authenticator ||
-      verifiedPrincipal(initial, env)?.scopeId !== scope.scopeId)) return null;
+      verifiedPrincipal(initial, env, true)?.scopeId !== scope.scopeId)) return null;
   return scope;
 }
 

@@ -15,10 +15,13 @@ import {
   projectSkillForHilbertScope,
   grantGroupAccess,
   grantGuestAccess,
+  isNonOwnerAuth,
   isToolAllowedForHilbertScope,
   mentionsHilbertName,
   recordGroupContextMessage,
   resetGroupContextForTests,
+  resolveActionPrincipalFromAuth,
+  resolveDeliveryAudienceFromAuth,
   resolveScopeFromAuth,
   resolveTelegramAccess,
   revokeGroupAccess,
@@ -418,4 +421,39 @@ void test("safe fs rejects symlinks, uses atomic replacement and serializes abor
   await Promise.all([first, assert.rejects(cancelled)]);
   await withFileLock(lock, () => order.push(readFileSync(core, "utf8")));
   assert.deepEqual(order, ["first", "two"]);
+});
+
+void test("accepts pre-0.3.2 persisted initiator only with a fully verified matching current principal", (t) => {
+  const { env, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const ownerScope = resolveTelegramAccess({ chatId: "1001", userId: "1001", chatType: "private" }, env)!;
+  const guestScope = resolveTelegramAccess({ chatId: "2002", userId: "2002", chatType: "private" }, env)!;
+  const stripSplit = (principal: NonNullable<ReturnType<typeof makeAuth>["current"]>) => {
+    const attrs = Object.fromEntries(
+      Object.entries(principal.attributes).filter(
+        ([k, v]) => k !== "hilbert_action_principal" && k !== "hilbert_delivery_audience" && typeof v === "string",
+      ),
+    ) as Record<string, string>;
+    return { ...principal, attributes: attrs };
+  };
+  const current = makeAuth(ownerScope).current!;
+  const legacyOwnerInit = stripSplit(current);
+  const legacyGuestInit = stripSplit(makeAuth(guestScope).current!);
+  // Positive: resumed 0.3.1 owner DM session receiving a 0.3.2 turn.
+  const resumed = { initiator: legacyOwnerInit, current };
+  assert.equal(resolveDeliveryAudienceFromAuth(resumed, env), "owner_dm");
+  assert.equal(resolveActionPrincipalFromAuth(resumed, env), "owner");
+  assert.equal(isNonOwnerAuth(resumed, env), false);
+  // Negative: legacy principal alone (no current) fails closed.
+  assert.equal(resolveDeliveryAudienceFromAuth({ initiator: legacyOwnerInit, current: null }, env), "unknown");
+  // Negative: legacy current principal fails closed.
+  assert.equal(resolveDeliveryAudienceFromAuth({ initiator: current, current: legacyOwnerInit }, env), "unknown");
+  // Negative: partial split attribute on initiator fails closed.
+  const partialInit = {
+    ...legacyOwnerInit,
+    attributes: { ...legacyOwnerInit.attributes, hilbert_action_principal: "owner" },
+  };
+  assert.equal(resolveDeliveryAudienceFromAuth({ initiator: partialInit, current }, env), "unknown");
+  // Negative: mismatched scopeId fails closed even for legacy initiator.
+  assert.equal(resolveDeliveryAudienceFromAuth({ initiator: legacyGuestInit, current }, env), "unknown");
 });
