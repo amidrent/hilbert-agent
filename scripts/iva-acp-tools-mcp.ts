@@ -9,7 +9,9 @@ import { parseEnv } from "node:util";
 import { resolveDataDir } from "@iva/data-dir";
 import { resolveVaultDir } from "@iva/vault-dir";
 import type { SessionAuthContext } from "eve";
-import { buildHilbertScope, GUEST_USER_ID_RE, isOwnerUserId, scopeAuthAttributes } from "#lib/hilbert-scope.ts";
+import {
+  buildHilbertScope, GUEST_USER_ID_RE, isOwnerUserId, resolveDeliveryAudienceFromAuth, scopeAuthAttributes,
+} from "#lib/hilbert-scope.ts";
 import { readPluginEnv } from "#lib/plugin-config.ts";
 import { expandPluginPlaceholders, readPlugin } from "#lib/plugin-reader.ts";
 import {
@@ -424,6 +426,8 @@ export function createIvaToolsDispatcher(
 
       try {
         const ctx = buildTurnContext(options, signal);
+        if (process.env.HILBERT_ENABLED === "1" && resolveDeliveryAudienceFromAuth(ctx.session.auth) === "unknown")
+          throw new Error("unauthorized_scope");
         const result = await tool.run(validated.value, ctx);
         const text = serializeToolOutput(result);
         return isToolErrorResult(result)

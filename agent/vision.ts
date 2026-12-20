@@ -9,7 +9,7 @@ import {
   makeTextModel,
 } from "./provider.ts";
 import { makeClaudeCliModel } from "./lib/claude-cli.ts";
-import { scopeAuthAttributes, type HilbertScope } from "./lib/hilbert-scope.ts";
+import type { HilbertScope } from "./lib/hilbert-scope.ts";
 import {
   chatCompletionsUsageTokens,
   recordVisionStreamUsage,
@@ -37,20 +37,10 @@ export async function describeImage(
   const prompt = question?.trim()
     ? `${PROMPT}\n\nВопрос к изображению: ${question.trim()}`
     : PROMPT;
-  // Inbound vision runs before an Eve session exists. Rebuild only the verified
-  // scope attributes, never a CLI model or the owner's vision probe.
-  if (scope && scope.role !== "owner") {
-    const { resolveNonOwnerStepModel, stepModelChoice } = await import("./agent.ts");
-    const group = scope.deliveryAudience === "factory_group";
-    const issuer = group ? `telegram:${scope.chatId}` : "telegram";
-    const auth = { initiator: null, current: {
-      authenticator: "telegram-webhook", issuer, principalId: `${issuer}:${scope.userId}`,
-      principalType: scope.actionPrincipal === "member" ? "service" : "user",
-      attributes: { ...scopeAuthAttributes(scope), chat_type: group ? "group" : "private",
-        chat_id: scope.chatId, user_id: scope.userId },
-    } };
-    const { choice, env } = resolveNonOwnerStepModel(auth, stepModelChoice({ session: { id: "", auth } }));
-    if (!env) throw new Error("Invalid non-owner vision scope");
+  // Inbound media can have a narrower scope than the eventual Eve session.
+  if (scope && (scope.role !== "owner" || scope.deliveryAudience !== "owner_dm")) {
+    const { resolveNonOwnerStepModelForScope, stepModelChoice } = await import("./agent.ts");
+    const { choice, env } = resolveNonOwnerStepModelForScope(scope, stepModelChoice({ session: { id: "" } }));
     const model = makeTextModel({ ...choice, chatModelSeesImages: choice.seesImages, env });
     traceModelInvocation("vision", choice.provider, choice.model);
     const result = await generateText({

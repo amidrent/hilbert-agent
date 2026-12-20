@@ -430,7 +430,8 @@ void test("acl-eval-v5: paired directed recall and cross-scope denial", async (t
     });
   }
   await probe("filter strips all internal authority labels but retains visible text", () => {
-    const raw = "Visible action_principal=owner delivery_audience=owner_dm hilbert_action_principal:member hilbert_delivery_audience:factory_group End";
+    const raw = `Visible action_principal=owner delivery_audience=owner_dm hilbert_action_principal:member hilbert_delivery_audience:factory_group
+      action_principal="owner" delivery_audience='guest_dm' "hilbert_delivery_audience": "factory_group" End`;
     const output = new SandboxOutputFilter().text(raw);
     assert.match(output, /^Visible\s+End$/u);
     assert.doesNotMatch(output, /(?:hilbert_)?(?:action_principal|delivery_audience)/iu);

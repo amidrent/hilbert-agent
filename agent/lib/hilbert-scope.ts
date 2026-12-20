@@ -632,6 +632,7 @@ function verifiedSandboxScope(auth: Auth, env: NodeJS.ProcessEnv): HilbertScope 
 }
 
 export function verifiedScopeBinding(auth?: SessionAuthContext | null, env = process.env): string | undefined {
+  if (env.HILBERT_SANDBOX_SCOPED_AUTH !== "1") return undefined;
   const scope = verifiedSandboxScope(auth, env);
   return scope ? sandboxBinding(scope) : undefined;
 }

@@ -9,6 +9,7 @@ import { readAuth } from "./lib/codex-auth.ts";
 import { resolveDataDir } from "./lib/data-dir.ts";
 import {
   ensureScopeVault,
+  type HilbertScope,
   includeStaticInstructionsForHilbertScope,
   isSkillAllowedForHilbertScope,
   isToolAllowedForHilbertScope,
@@ -103,7 +104,17 @@ export function resolveNonOwnerStepModel(
   const scope = resolveScopeFromAuth(auth, env);
   if (scope.deliveryAudience === "owner_dm")
     return { choice: baseChoice, env: undefined, transport: transportOfProvider(baseChoice.provider) };
-  if (scope.deliveryAudience === "unknown") throw new Error("Invalid or unknown scope");
+  return resolveNonOwnerStepModelForScope(scope, baseChoice, env);
+}
+
+/** For an already admitted media scope or a verified session, never raw auth attributes. */
+export function resolveNonOwnerStepModelForScope(
+  scope: HilbertScope,
+  baseChoice: ReturnType<typeof stepModelChoice>,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  if (scope.deliveryAudience !== "factory_group" && scope.deliveryAudience !== "guest_dm")
+    throw new Error("Invalid or unknown scope");
   ensureScopeVault(scope);
 
   const rawProvider = (env.HILBERT_GUEST_PROVIDER ?? "custom").trim().toLowerCase();

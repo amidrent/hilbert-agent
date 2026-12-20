@@ -312,7 +312,13 @@ test("live grants, projection prefixes, CORE and owner metadata remain isolated 
   assert.equal(requests.mock.callCount(), 1);
   delete process.env.MEMORY_SEARCH_MODE;
   assert.deepEqual(await files(owner, "RiverQuartz"), projected);
+  const warm = cacheStats.entries;
+  rmSync(join(guest, "CORE.md"));
+  assert.deepEqual(await files(visitor, "MistyQuartz"), ["cards/seed.md"]);
+  assert.equal(cacheStats.entries, warm - 1, "evict only the missing scoped CORE");
   assert.ok(revokeGroupAccess("-3"));
+  assert.deepEqual(await files(owner, "RiverQuartz", ["cards"]), []);
+  assert.equal(cacheStats.entries, warm - 4, "evict the entire revoked projection, including CORE outside the query");
   assert.deepEqual(await files(owner, "RiverQuartz"), []);
   assert.deepEqual(await search(factory, "RiverQuartz"), { ok: false, error: "unauthorized_scope", count: 0, hits: [] });
 });

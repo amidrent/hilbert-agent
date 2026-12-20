@@ -26,6 +26,7 @@ import {
   sandboxBinding,
   scopeAuthAttributes,
   shouldSuppressBotLoop,
+  verifiedScopeBinding,
 } from "./hilbert-scope.ts";
 import {
   addBehaviorRule,
@@ -180,6 +181,15 @@ void test("real step resolver overrides a configured Claude colleague for both n
     assert.equal(model.modelId, "gemini-4-hydrogen");
     assert.match(model.provider, /^iva-custom/u);
   }
+});
+
+void test("a valid sandbox binding is accepted only in scoped sandbox mode", (t) => {
+  const { env, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const scope = buildHilbertScope("guest_dm", "2002", "2002", env);
+  const auth = sandboxAuth(scope);
+  assert.equal(verifiedScopeBinding(auth, { ...env, HILBERT_SANDBOX_SCOPED_AUTH: "1" }), sandboxBinding(scope));
+  assert.equal(verifiedScopeBinding(auth, { ...env, HILBERT_SANDBOX_SCOPED_AUTH: "0" }), undefined);
 });
 
 void test("skill and static instruction policy covers HTTP, forced groups and absent sandbox roles", (t) => {

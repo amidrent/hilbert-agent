@@ -59,7 +59,11 @@ const docCache = new Map<string, CachedDoc>();
 // Счётчики для тестов: сколько карточек реально прочитано с диска и сколько раз собран
 // FTS-индекс. Больше их никто не читает — это единственный способ отличить попадание в
 // кэш от повторной работы, не меряя время.
-export const cacheStats = { fileReads: 0, indexBuilds: 0 };
+export const cacheStats = {
+  fileReads: 0,
+  indexBuilds: 0,
+  get entries() { return docCache.size; },
+};
 
 export interface LoadedDocs {
   docs: Doc[];
@@ -76,6 +80,7 @@ function loadAuthorizedDocs(
 ): LoadedDocs {
   const fingerprint = createHash("sha256");
   const visited: string[] = [];
+  const visitedCore = new Set<string>();
   const files: { root: AuthorizedSearchRoot; candidate: string; core: boolean }[] = [];
   for (const root of roots) {
     fingerprint.update(JSON.stringify([root.realRoot, root.prefix])).update("\0");
@@ -89,7 +94,9 @@ function loadAuthorizedDocs(
     }
     if ((!ownerAudience || root.prefix) && (!scopeDirs || scopeDirs.includes("CORE.md"))) {
       // behavior_rules stores facts as plain Markdown, not frontmatter cards.
-      files.push({ root, candidate: join(root.realRoot, "CORE.md"), core: true });
+      const candidate = join(root.realRoot, "CORE.md");
+      visitedCore.add(`${root.prefix}\0${candidate}`);
+      files.push({ root, candidate, core: true });
     }
   }
   // Vault меняется и ИЗВНЕ процесса — ночной Brain пишет карточки, `git pull` подтягивает
@@ -152,8 +159,14 @@ function loadAuthorizedDocs(
   // Удалённая карточка не должна держать память вечно. Чистим только то, что лежит в
   // просмотренных сейчас каталогах: вызов с узким scope не обязан выбрасывать из кэша
   // карточки, на которые он просто не смотрел.
-  for (const key of docCache.keys())
-    if (!seen.has(key) && visited.some((dir) => key.startsWith(dir))) docCache.delete(key);
+  // Only owner DM searches see the complete set of live group projections.
+  const activePrefixes = ownerAudience && roots.length ? new Set(roots.map(({ prefix }) => prefix)) : null;
+  for (const key of docCache.keys()) {
+    if (seen.has(key)) continue;
+    const revoked = activePrefixes && key.startsWith("factory-group:") &&
+      !activePrefixes.has(key.slice(0, key.indexOf("\0")));
+    if (revoked || visitedCore.has(key) || visited.some((dir) => key.startsWith(dir))) docCache.delete(key);
+  }
 
   return { docs, signature: fingerprint.digest("hex") };
 }

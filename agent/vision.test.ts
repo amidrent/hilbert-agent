@@ -3,9 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { APICallError } from "ai";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { tempDir } from "../scripts/fixtures/temp-dir.ts";
-import { buildHilbertScope } from "./lib/hilbert-scope.ts";
+import { buildHilbertScope, resolveTelegramAccess } from "./lib/hilbert-scope.ts";
+import { noticeSender } from "./lib/outbox.ts";
+import { runTelegramInbound } from "./lib/telegram-inbound.ts";
 import { traceDay, traceFilePath } from "./lib/trace.ts";
 import { getCliSpawnTelemetry } from "./lib/usage-tap.ts";
 
@@ -13,29 +16,47 @@ import { getCliSpawnTelemetry } from "./lib/usage-tap.ts";
 process.env.MODEL_PROVIDER = "codex";
 const { chatModelSeesImages, makeVisionProbe, describeImage } = await import("./vision.ts");
 
+function visionFixture(t: test.TestContext) {
+  const old = process.env;
+  const data = tempDir("guest-vision-");
+  process.env = {
+    ...old, ASSISTANT_DATA_DIR: data, ASSISTANT_VAULT_DIR: join(data, "owner"),
+    HILBERT_ENABLED: "1", OWNER_USER_ID: "1", TELEGRAM_ALLOWED_USER_IDS: "1,8", TELEGRAM_ALLOWED_GROUP_IDS: "-8",
+    HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_BASE_URL: "https://guest.invalid/v1",
+    HILBERT_GUEST_API_KEY: "vision-key", HILBERT_GUEST_MODEL: "gemini-4-hydrogen", GEMINI_API_KEY: "owner-key",
+  };
+  const before = getCliSpawnTelemetry();
+  t.after(() => {
+    process.env = old;
+    assert.deepEqual(getCliSpawnTelemetry(), before);
+  });
+  const requests = t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+    if (String(url) === "https://telegram.invalid/file/botfixture/photo.jpg")
+      return Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
+    assert.equal(String(url), "https://guest.invalid/v1/chat/completions");
+    assert.equal(new Headers(init.headers).get("authorization"), "Bearer vision-key");
+    assert.ok(typeof init.body === "string");
+    const body = JSON.parse(init.body) as { model: string; messages: { content: { type: string }[] }[] };
+    assert.equal(body.model, "gemini-4-hydrogen");
+    assert.equal(body.messages[0].content[1].type, "image_url");
+    return Promise.resolve(Response.json({
+      choices: [{ index: 0, message: { role: "assistant", content: "a bird" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 7, completion_tokens: 3 },
+    }));
+  });
+  return { data, requests };
+}
+
 for (const role of ["guest_dm", "group"] as const) {
   await test(`${role} vision uses only guest HTTPS, including when the key is missing`, async (t) => {
-    const old = process.env;
-    const data = tempDir("guest-vision-");
-    process.env = {
-      ...old, ASSISTANT_DATA_DIR: data, HILBERT_GUEST_PROVIDER: "custom",
-      HILBERT_GUEST_BASE_URL: "https://guest.invalid/v1", HILBERT_GUEST_API_KEY: "vision-key",
-      HILBERT_GUEST_MODEL: "gemini-4-hydrogen", GEMINI_API_KEY: "owner-key",
-    };
-    t.after(() => { process.env = old; });
-    const before = getCliSpawnTelemetry();
-    const scope = buildHilbertScope(role, role === "group" ? "-8" : "8", "8");
-    const mock = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-      assert.equal(String(url), "https://guest.invalid/v1/chat/completions");
-      assert.equal(new Headers(init.headers).get("authorization"), "Bearer vision-key");
-      const body = JSON.parse(String(init.body));
-      assert.equal(body.model, "gemini-4-hydrogen");
-      assert.equal(body.messages[0].content[1].type, "image_url");
-      return Response.json({ choices: [{ index: 0, message: { role: "assistant", content: "a bird" }, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 3 } });
+    const { data, requests } = visionFixture(t);
+    const scope = resolveTelegramAccess({
+      chatId: role === "group" ? "-8" : "8", chatType: role === "group" ? "group" : "private", userId: "8",
     });
+    assert.ok(scope && scope.role === role);
     const describe = () => describeImage(new Uint8Array([1, 2, 3]).buffer, "image/jpeg", undefined, scope);
     assert.equal(await describe(), "a bird");
-    const row = JSON.parse(readFileSync(traceFilePath(traceDay(), data), "utf8").trim());
+    const row = JSON.parse(readFileSync(traceFilePath(traceDay(), data), "utf8")) as { data: unknown; source: string };
     assert.deepEqual(row.data, { provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible" });
     assert.equal(row.source, "vision");
     delete process.env.HILBERT_GUEST_API_KEY;
@@ -44,10 +65,50 @@ for (const role of ["guest_dm", "group"] as const) {
       process.env.HILBERT_GUEST_PROVIDER = provider;
       await assert.rejects(describe(), /CLI provider forbidden/u);
     }
-    assert.equal(mock.mock.callCount(), 1);
-    assert.deepEqual(getCliSpawnTelemetry(), before);
+    assert.equal(requests.mock.callCount(), 1);
   });
 }
+
+await test("owner photo sent to a colleague bot uses an isolated DM vault and guest vision", async (t) => {
+  const { data, requests } = visionFixture(t);
+  const unexpected = () => assert.fail("unexpected owner probe or side effect");
+  const turn = await runTelegramInbound({
+    chat: { id: "1", type: "private" }, from: { id: "1", isBot: false }, messageId: "5",
+    raw: { message_id: 5, photo: [{ file_id: "photo" }] }, attachments: [], text: "", caption: "",
+  }, {
+    botId: "9", botToken: "fixture", apiBaseUrl: "https://telegram.invalid", colleaguesEnabled: true,
+    request: () => Promise.resolve({ body: { result: { file_path: "photo.jpg" } } }),
+    startTyping: async () => {}, onAccepted: async () => {}, onAbandoned: unexpected,
+    consumeCancelledMark: () => false, sendMessage: noticeSender(unexpected), transcribe: unexpected,
+    chatModelSeesImages: unexpected,
+    describeImage: (bytes, mime, scope) => {
+      assert.equal(scope?.deliveryAudience, "guest_dm");
+      assert.equal(scope?.userId, "1");
+      return describeImage(bytes, mime, undefined, scope);
+    },
+  });
+  assert.equal(turn?.auth?.attributes.hilbert_delivery_audience, "owner_dm");
+  assert.match(turn?.context?.join("\n") ?? "", /a bird/u);
+  assert.equal(readdirSync(join(data, "scopes", "dm-1", "attachments")).length, 1);
+  assert.equal(existsSync(join(data, "owner")), false);
+  assert.equal(requests.mock.callCount(), 2);
+});
+
+await test("non-owner vision rejects owner_dm and unknown audiences before model or vault access", async (t) => {
+  const { data, requests } = visionFixture(t);
+  const { resolveNonOwnerStepModelForScope, stepModelChoice } = await import("./agent.ts");
+  const base = stepModelChoice({ session: { id: "" } });
+  const owner = buildHilbertScope("owner", "1", "1");
+  const guest = buildHilbertScope("guest_dm", "8", "8");
+  for (const deliveryAudience of ["owner_dm", "unknown"] as const) {
+    assert.throws(() => resolveNonOwnerStepModelForScope({ ...owner, deliveryAudience }, base), /Invalid or unknown scope/u);
+    await assert.rejects(describeImage(new ArrayBuffer(1), "image/jpeg", undefined, { ...guest, deliveryAudience }),
+      /Invalid or unknown scope/u);
+  }
+  assert.equal(existsSync(join(data, "owner")), false);
+  assert.equal(existsSync(guest.vaultDir), false);
+  assert.equal(requests.mock.callCount(), 0);
+});
 
 type Answer = Awaited<ReturnType<Parameters<typeof makeVisionProbe>[0]>>;
 
