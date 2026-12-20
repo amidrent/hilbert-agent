@@ -3,7 +3,7 @@ import { safeReadFileUtf8, sha256Buffer } from "../lib/safe-fs.ts";
 import { CORE_CAP } from "../lib/core-cap.ts";
 import { clampCore } from "../lib/core-clamp.ts";
 import { readScopedCoreMarkdown } from "../lib/hilbert-behavior.ts";
-import { isNonOwnerAuth, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
+import { isHilbertEnforcementActive, resolveVerifiedScopeFromAuth } from "../lib/hilbert-scope.ts";
 import {
   vaultDirErrorText,
   vaultMisconfiguredMarkdown,
@@ -35,16 +35,11 @@ export default defineDynamic({
   events: {
     // turn.started — перечитывается каждый турн, чтобы CORE не «застывал» после правок.
     "turn.started": (_event, ctx) => {
-      const guest = isNonOwnerAuth(ctx.session.auth);
-      const text = guest
-        ? readScopedCoreMarkdown(resolveScopeFromAuth(ctx.session.auth))
-        : coreMarkdown();
-      if (
-        !guest &&
-        process.env.HILBERT_ENABLED !== "1" &&
-        process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1"
-      )
-        return defineInstructions({ markdown: text });
+      const auth = ctx.session?.auth;
+      if (!isHilbertEnforcementActive(auth)) return defineInstructions({ markdown: coreMarkdown() });
+      const scope = resolveVerifiedScopeFromAuth(auth);
+      if (!scope) return defineInstructions({ markdown: "<CORE></CORE>" });
+      const text = scope.deliveryAudience === "owner_dm" ? coreMarkdown() : readScopedCoreMarkdown(scope);
       return defineInstructions({
         markdown: `<CORE version="${sha256Buffer(text)}">\n${text || "(empty — all previous CORE memory entries have been cleared)"}\n</CORE>`,
       });

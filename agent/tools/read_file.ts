@@ -1,7 +1,11 @@
 import { defineTool } from "eve/tools";
 import { z } from "zod";
-import { open, readFile } from "node:fs/promises";
-import { resolveVaultToolPath } from "../lib/vault-file-search.ts";
+import { constants, realpathSync, statSync } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
+import {
+  resolveAuthorizedReadPath, resolveAuthorizedSearchRoots, resolveVaultToolPath,
+} from "../lib/vault-file-search.ts";
+import { isHilbertEnforcementActive, resolveVerifiedScopeFromAuth, type HilbertScope } from "../lib/hilbert-scope.ts";
 import { vaultDirErrorText } from "../lib/vault-error.ts";
 import { MAX_IMAGE_BYTES } from "../lib/attachment-ref.ts";
 import { tr } from "../lib/i18n.ts";
@@ -113,17 +117,14 @@ function describedImage(
 }
 
 async function readImage({
-  path,
-  file,
-  mime,
-  size,
-  question,
+  path, handle, mime, size, question, scope,
 }: {
   path: string;
-  file: string;
+  handle: FileHandle;
   mime: string;
   size: number;
   question?: string;
+  scope?: HilbertScope;
 }): Promise<ReadFileResult> {
   if (size > MAX_IMAGE_BYTES)
     return fail(
@@ -133,13 +134,14 @@ async function readImage({
         `картинка ${size} байт, больше предела ${MAX_IMAGE_BYTES} байт`,
       ),
     );
-  const bytes = await readFile(file);
+  const bytes = await handle.readFile();
   let description: string;
   try {
     description = await describeImage(
       bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
       mime,
       question,
+      scope,
     );
   } catch (error) {
     console.error("[read_file] vision упал:", error);
@@ -192,7 +194,9 @@ function textResult(
   };
 }
 
-export default defineTool({
+const unauthorized = Object.freeze({ ok: false, error: "unauthorized_scope" } as const);
+
+export const readFileTool = defineTool({
   description:
     "Прочитать файл хоста. path — абсолютный или от корня vault. " +
     "Текст (UTF-8): offset (1-based) и limit — диапазон строк. " +
@@ -216,36 +220,48 @@ export default defineTool({
       .optional()
       .describe("Для картинки: вопрос к ней"),
   }),
-  async execute({ path, offset, limit, question }): Promise<ReadFileResult> {
-    let raw: string;
+  async execute({ path, offset, limit, question }, ctx): Promise<ReadFileResult | typeof unauthorized> {
+    const auth = ctx?.session?.auth;
+    const active = isHilbertEnforcementActive(auth);
     try {
-      const file = resolveVaultToolPath(path);
-      const handle = await open(file, "r");
-      let head: Uint8Array;
-      let size: number;
+      const file = active
+        ? resolveAuthorizedReadPath(path, resolveAuthorizedSearchRoots(auth) ?? [])
+        : resolveVaultToolPath(path);
+      if (!file) return unauthorized;
+      const flags = constants.O_RDONLY | constants.O_NONBLOCK | (active ? constants.O_NOFOLLOW : 0);
+      const handle = await open(file, flags);
       try {
-        size = (await handle.stat()).size;
+        // Pin one descriptor across sniffing and reading, including image reads.
+        const opened = await handle.stat();
+        if (!opened.isFile()) return fail(path, "Not a regular file");
+        if (active) {
+          const current = statSync(file);
+          if (realpathSync(file) !== file || opened.dev !== current.dev || opened.ino !== current.ino)
+            return unauthorized;
+        }
+        const size = opened.size;
         const buffer = new Uint8Array(Math.min(SNIFF_BYTES, size));
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        head = buffer.subarray(0, bytesRead);
+        const head = buffer.subarray(0, bytesRead);
+        const mime = imageType(head);
+        if (mime) {
+          const scope = active ? resolveVerifiedScopeFromAuth(auth) : null;
+          if (active && !scope) return unauthorized;
+          return await readImage({ path, handle, mime, size, question, scope: scope ?? undefined });
+        }
+        if (head.includes(0))
+          return fail(path, tr(
+            `binary file (${size} bytes): neither text nor an image`,
+            `двоичный файл (${size} байт): не текст и не картинка`,
+          ));
+        return textResult(path, await handle.readFile("utf8"), offset, limit);
       } finally {
         await handle.close();
       }
-      const mime = imageType(head);
-      if (mime) return await readImage({ path, file, mime, size, question });
-      if (head.includes(0))
-        return fail(
-          path,
-          tr(
-            `binary file (${size} bytes): neither text nor an image`,
-            `двоичный файл (${size} байт): не текст и не картинка`,
-          ),
-        );
-      raw = await readFile(file, "utf8");
     } catch (error) {
-      return fail(path, reason(error));
+      return active ? unauthorized : fail(path, reason(error));
     }
-
-    return textResult(path, raw, offset, limit);
   },
 });
+
+export default readFileTool;

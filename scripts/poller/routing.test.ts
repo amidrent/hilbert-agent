@@ -61,7 +61,8 @@ void test("verified owner grants reach real inbox and busy routing without a res
       session: { id: "test", turn: { id: "t" }, auth: { initiator: null, current: {
         authenticator: "telegram-webhook", principalId: "telegram:1", principalType: "user", issuer: "telegram",
         attributes: {
-          hilbert_role: "owner", chat_type: "private", chat_id: "1", user_id: "1",
+          hilbert_role: "owner", hilbert_action_principal: "owner", hilbert_delivery_audience: "owner_dm",
+          chat_type: "private", chat_id: "1", user_id: "1",
           hilbert_user_id: "1", hilbert_chat_id: "1",
         },
       } } },

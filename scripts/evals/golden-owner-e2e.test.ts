@@ -169,11 +169,17 @@ void test("preload is enforced in a separate process; a caught off-recorder atte
 
 void test("G5 exercises missing keys, CLI bans and the exact eight tools for both roles", async (t) => {
   const dir = temp(t);
+  const previous = process.env;
+  const ambient = { ...previous, OWNER_USER_ID: "7", GEMINI_API_KEY: "fixture" };
+  process.env = ambient;
+  t.after(() => { process.env = previous; });
   await guestPolicyProof(dir);
+  assert.ok(process.env === ambient);
   for (const tools of [GUEST_DM_ALLOWED_TOOLS, GROUP_ALLOWED_TOOLS]) {
     tools.add("unexpected");
     try {
       await assert.rejects(guestPolicyProof(dir), /allowlist drift/u);
+      assert.ok(process.env === ambient);
     } finally {
       tools.delete("unexpected");
     }

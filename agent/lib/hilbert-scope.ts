@@ -4,14 +4,21 @@ import { safePath, safeReadFileUtf8, safeWriteFileAtomic } from "./safe-fs.ts";
 import { join, resolve, sep } from "node:path";
 import type { AgentConfig, AuthPrincipal, SessionAuthContext } from "eve";
 import { resolveVaultDir } from "@iva/vault-dir";
-import { botIdFromToken } from "../../packages/telegram-bots/index.ts";
+import { botIdFromToken, validTelegramBotId } from "../../packages/telegram-bots/index.ts";
+import { TURN_KINDS } from "./eve-auth.ts";
 import { dataDir } from "./data-dir.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 
 export type HilbertRole = "owner" | "guest_dm" | "group";
 
+export type ActionPrincipal = "owner" | "member" | "guest" | "unknown";
+export type DeliveryAudience = "owner_dm" | "factory_group" | "guest_dm" | "unknown";
+type Auth = SessionAuthContext | null | undefined;
+
 export interface HilbertScope {
   readonly role: HilbertRole;
+  readonly actionPrincipal: ActionPrincipal;
+  readonly deliveryAudience: DeliveryAudience;
   readonly scopeId: string;
   readonly chatId: string;
   readonly userId: string;
@@ -312,33 +319,39 @@ export function buildHilbertScope(
   chatId: string,
   userId: string,
   env: NodeJS.ProcessEnv = process.env,
+  isBot = false,
 ): HilbertScope {
   if (!SAFE_ID_RE.test(chatId) || !SAFE_ID_RE.test(userId)) {
     throw new Error("Invalid Telegram chat or user identifier");
   }
   if (role === "owner") {
     const vaultDir = resolvedOwnerVault(env);
-    return {
+    return Object.freeze({
       role: "owner",
+      actionPrincipal: "owner",
+      deliveryAudience: "owner_dm",
       scopeId: "owner",
       chatId,
       userId,
       vaultDir,
       rulesFile: join(resolvedDataRoot(env), "custom", "agent", "instructions", "hilbert-rules.md"),
       coreFile: join(vaultDir, "CORE.md"),
-    };
+    });
   }
   const folder = role === "guest_dm" ? `dm-${userId}` : `group-${chatId}`;
   const vaultDir = safeScopedVaultDir(folder, env);
-  return {
+  const ownerInGroup = !isBot && env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" && isOwnerUserId(userId, env);
+  return Object.freeze({
     role,
+    actionPrincipal: role === "guest_dm" ? "guest" : ownerInGroup ? "owner" : "member",
+    deliveryAudience: role === "guest_dm" ? "guest_dm" : "factory_group",
     scopeId: role === "guest_dm" ? `dm:${userId}` : `group:${chatId}`,
     chatId,
     userId,
     vaultDir,
     rulesFile: join(vaultDir, "behavior.md"),
     coreFile: join(vaultDir, "CORE.md"),
-  };
+  });
 }
 
 export function ensureScopeVault(scope: HilbertScope): void {
@@ -352,15 +365,18 @@ export function resolveTelegramAccess(
     readonly chatType: string;
     readonly userId?: string;
     readonly isBot?: boolean;
+    readonly botId?: string;
+    readonly requireApprovedGroup?: boolean;
   },
   env: NodeJS.ProcessEnv = process.env,
 ): HilbertScope | null {
   const { chatId, chatType, userId } = input;
-  if (!userId || !SAFE_ID_RE.test(userId) || !SAFE_ID_RE.test(chatId)) return null;
+  if (!userId || !GUEST_USER_ID_RE.test(userId) || !SAFE_ID_RE.test(chatId)) return null;
   const ownerId = resolveOwnerUserId(env);
   if (!ownerId) return null;
 
   if (chatType === "private") {
+    if (input.isBot || (isHilbertEnforcementActive(null, env) && chatId !== userId)) return null;
     if (userId === ownerId) {
       return buildHilbertScope("owner", chatId, userId, env);
     }
@@ -371,18 +387,17 @@ export function resolveTelegramAccess(
   }
 
   if (chatType === "group" || chatType === "supergroup") {
+    if (!GROUP_CHAT_ID_RE.test(chatId)) return null;
     const reg = registryForAdmission(env);
     if (!reg || Object.hasOwn(reg.revokedGroups ?? {}, chatId)) return null;
     if (allowedGroupChatIds(env, reg).has(chatId)) {
-      return buildHilbertScope("group", chatId, userId, env);
+      const colleague = input.botId !== undefined && input.botId !== botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+      return buildHilbertScope("group", chatId, userId, env, input.isBot || colleague);
     }
-    // Even if no explicit groups are registered yet, group chats NEVER receive owner role
-    // (owner privileges and private vault are strictly restricted to verified owner private DM).
-    const groupsConfigured =
-      Boolean((env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim()) ||
-      Object.keys(reg.groups).length > 0;
-    if (!groupsConfigured && userId === ownerId) {
-      return buildHilbertScope("group", chatId, userId, env);
+    // Legacy unconfigured installations may admit a message, never factory authority.
+    const groupsConfigured = envGroupChatIds(env).size > 0 || Object.keys(reg.groups).length > 0;
+    if (!input.requireApprovedGroup && !groupsConfigured && userId === ownerId && !isHilbertEnforcementActive(null, env)) {
+      return buildHilbertScope("group", chatId, userId, env, true);
     }
     return null;
   }
@@ -391,13 +406,15 @@ export function resolveTelegramAccess(
 }
 
 export function scopeAuthAttributes(scope: HilbertScope): Record<string, string> {
-  return {
+  return Object.freeze({
     hilbert_role: scope.role,
+    hilbert_action_principal: scope.actionPrincipal,
+    hilbert_delivery_audience: scope.deliveryAudience,
     hilbert_scope_id: scope.scopeId,
     hilbert_scope_vault: scope.vaultDir,
     hilbert_chat_id: scope.chatId,
     hilbert_user_id: scope.userId,
-  };
+  });
 }
 
 function readAttr(principal: AuthPrincipal | null | undefined, key: string): string | undefined {
@@ -405,59 +422,104 @@ function readAttr(principal: AuthPrincipal | null | undefined, key: string): str
   return typeof val === "string" ? val : undefined;
 }
 
-export function resolveScopeFromAuth(
-  auth: SessionAuthContext | null | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): HilbertScope {
-  const principal = auth?.current ?? auth?.initiator ?? null;
-  const roleRaw = readAttr(principal, "hilbert_role");
-  const chatType = readAttr(principal, "chat_type");
-  const peerBotId = readAttr(principal, "peer_bot_id");
-  const chatId = readAttr(principal, "hilbert_chat_id") ?? readAttr(principal, "chat_id");
-  const userId = readAttr(principal, "hilbert_user_id") ?? readAttr(principal, "user_id");
-
-  const forcedGroup =
-    chatType === "group" ||
-    chatType === "supergroup" ||
-    Boolean(peerBotId && chatType !== "private");
-
-  if (
-    forcedGroup &&
-    chatId &&
-    SAFE_ID_RE.test(chatId)
-  ) {
-    const uid = userId && SAFE_ID_RE.test(userId) ? userId : "0";
-    return buildHilbertScope("group", chatId, uid, env);
-  }
-
-  if (
-    (roleRaw === "guest_dm" || roleRaw === "group") &&
-    chatId &&
-    userId &&
-    SAFE_ID_RE.test(chatId) &&
-    SAFE_ID_RE.test(userId)
-  ) {
-    return buildHilbertScope(roleRaw, chatId, userId, env);
-  }
-
-  const fallbackOwner = resolveOwnerUserId(env) ?? "0";
-  return buildHilbertScope(
-    "owner",
-    chatId && SAFE_ID_RE.test(chatId) ? chatId : fallbackOwner,
-    userId && SAFE_ID_RE.test(userId) ? userId : fallbackOwner,
-    env,
-  );
+export function isHilbertEnforcementActive(auth: Auth, env = process.env): boolean {
+  if (env.HILBERT_ENABLED === "1" || env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return true;
+  return [auth?.current, auth?.initiator].some((p) => {
+    const a = p?.attributes;
+    return !!a && typeof a === "object" && (a.chat_type === "group" || a.chat_type === "supergroup" ||
+      "peer_bot_id" in a || Object.keys(a).some((key) => key.startsWith("hilbert_")));
+  });
 }
 
-export function isNonOwnerAuth(auth: SessionAuthContext | null | undefined): boolean {
-  const principal = auth?.current ?? auth?.initiator ?? null;
-  const role = readAttr(principal, "hilbert_role");
-  const chatType = readAttr(principal, "chat_type");
-  const peerBotId = readAttr(principal, "peer_bot_id");
-  if (role === "guest_dm" || role === "group") return true;
-  if (chatType === "group" || chatType === "supergroup") return true;
-  if (peerBotId && chatType !== "private") return true;
-  return false;
+function isPrimaryBot(p: AuthPrincipal, env: NodeJS.ProcessEnv): boolean {
+  return !("bot_id" in p.attributes) || p.attributes.bot_id === botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+}
+
+// Reconstruct authority and paths from the live registry, never from a claimed role or vault.
+function telegramScope(p: AuthPrincipal, env: NodeJS.ProcessEnv): HilbertScope | null {
+  const a = p.attributes;
+  const chatId = readAttr(p, "chat_id"), userId = readAttr(p, "user_id");
+  const chatType = readAttr(p, "chat_type");
+  if (!chatId || !userId || !chatType || a.hilbert_chat_id !== chatId || a.hilbert_user_id !== userId ||
+      "iva_turn" in a || "iva_helper" in a || ("bot_id" in a && !validTelegramBotId(a.bot_id))) return null;
+  const group = chatType === "group" || chatType === "supergroup";
+  const issuer = group ? `telegram:${chatId}` : "telegram";
+  if (p.issuer !== issuer || p.principalId !== `${issuer}:${userId}` ||
+      (p.principalType !== "user" && p.principalType !== "service")) return null;
+  if (group) {
+    if ("peer_bot_id" in a && (a.peer_bot_id !== userId || p.principalType !== "service")) return null;
+  } else if (chatType !== "private" || chatId !== userId || p.principalType !== "user" || "peer_bot_id" in a) {
+    return null;
+  }
+  const scope = resolveTelegramAccess({
+    chatId, chatType, userId, requireApprovedGroup: true,
+    isBot: p.principalType === "service", botId: readAttr(p, "bot_id"),
+  }, env);
+  if (!scope || a.hilbert_role !== scope.role || a.hilbert_delivery_audience !== scope.deliveryAudience) return null;
+  const expected = scopeAuthAttributes(scope);
+  for (const key of Object.keys(a)) {
+    if (key.startsWith("hilbert_") && key !== "hilbert_action_principal" &&
+        (!Object.hasOwn(expected, key) || a[key] !== expected[key])) return null;
+  }
+  // A colleague route can only attenuate a human owner's group turn, never elevate it.
+  if (a.hilbert_action_principal !== scope.actionPrincipal &&
+      !(group && a.hilbert_action_principal === "owner" && p.principalType === "user" &&
+        isOwnerUserId(userId, env) && !isPrimaryBot(p, env) && env.HILBERT_SANDBOX_SCOPED_AUTH !== "1")) return null;
+  return scope;
+}
+
+function verifiedPrincipal(p: AuthPrincipal, env: NodeJS.ProcessEnv): HilbertScope | null {
+  const a = p.attributes;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return null;
+  if (p.authenticator === "telegram-webhook") return telegramScope(p, env);
+  if (p.authenticator !== "iva-bearer" || p.principalType !== "service" ||
+      p.principalId !== "iva-internal-client" || env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return null;
+  const keys = Object.keys(a);
+  if (keys.length && (!TURN_KINDS.has(readAttr(p, "iva_turn") ?? "") ||
+      keys.some((key) => !["iva_turn", "iva_helper", "iva_max_steps", "iva_max_input_tokens", "bot_id"].includes(key)) ||
+      ("iva_helper" in a && a.iva_turn !== "helper"))) return null;
+  const owner = resolveOwnerUserId(env) ?? "0";
+  return buildHilbertScope("owner", owner, owner, env);
+}
+
+export function resolveVerifiedScopeFromAuth(auth: Auth, env = process.env): HilbertScope | null {
+  const p = auth?.current ?? auth?.initiator;
+  if (!p) return null;
+  if (p.authenticator === "hilbert-sandbox")
+    return env.HILBERT_SANDBOX_SCOPED_AUTH === "1" ? verifiedSandboxScope(auth, env) : null;
+  const scope = verifiedPrincipal(p, env);
+  const initial = auth?.initiator;
+  // Different people can speak in the same group session. The audience cannot change.
+  if (scope && initial && initial !== p && (initial.authenticator !== p.authenticator ||
+      verifiedPrincipal(initial, env)?.scopeId !== scope.scopeId)) return null;
+  return scope;
+}
+
+export function resolveActionPrincipalFromAuth(auth: Auth, env = process.env): ActionPrincipal {
+  if (!isHilbertEnforcementActive(auth, env)) return "owner";
+  return resolveVerifiedScopeFromAuth(auth, env)?.actionPrincipal ?? "unknown";
+}
+
+export function resolveDeliveryAudienceFromAuth(auth: Auth, env = process.env): DeliveryAudience {
+  if (!isHilbertEnforcementActive(auth, env)) return "owner_dm";
+  return resolveVerifiedScopeFromAuth(auth, env)?.deliveryAudience ?? "unknown";
+}
+
+export function resolveScopeFromAuth(auth: Auth, env = process.env): HilbertScope {
+  if (!isHilbertEnforcementActive(auth, env)) {
+    const p = auth?.current ?? auth?.initiator;
+    const chat = readAttr(p, "chat_id"), user = readAttr(p, "user_id");
+    const owner = resolveOwnerUserId(env) ?? "0";
+    return buildHilbertScope("owner", chat && SAFE_ID_RE.test(chat) ? chat : owner,
+      user && SAFE_ID_RE.test(user) ? user : owner, env);
+  }
+  const scope = resolveVerifiedScopeFromAuth(auth, env);
+  if (!scope) throw new Error("Invalid or unknown scope");
+  return scope;
+}
+
+export function isNonOwnerAuth(auth: Auth, env = process.env): boolean {
+  return resolveDeliveryAudienceFromAuth(auth, env) !== "owner_dm";
 }
 
 // Positive copies, not redactions: new owner prose and package files are private by default.
@@ -485,17 +547,14 @@ export const GUEST_ALLOWED_SKILLS: ReadonlySet<string> = new Set(guestSkills.key
 export const isSkillAllowedForHilbertScope: NonNullable<AgentConfig["allowsSkill"]> = (
   skillName, auth,
 ) => {
-  if (isNonOwnerAuth(auth)) return GUEST_ALLOWED_SKILLS.has(skillName);
-  const role = readAttr(auth?.current ?? auth?.initiator, "hilbert_role");
-  if (!role && process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return false;
-  return !role || role === "owner" || GUEST_ALLOWED_SKILLS.has(skillName);
+  const audience = resolveDeliveryAudienceFromAuth(auth);
+  return audience === "owner_dm" || (audience !== "unknown" && GUEST_ALLOWED_SKILLS.has(skillName));
 };
 
 export const includeStaticInstructionsForHilbertScope: NonNullable<AgentConfig["includeStaticInstructions"]> = (
   auth,
 ) => {
-  const role = readAttr(auth?.current ?? auth?.initiator, "hilbert_role");
-  return !isNonOwnerAuth(auth) && (role ? role === "owner" : process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1");
+  return resolveDeliveryAudienceFromAuth(auth) === "owner_dm";
 };
 
 export const projectSkillForHilbertScope: NonNullable<AgentConfig["transformSkill"]> = (
@@ -547,87 +606,68 @@ export function sandboxScope(
     )
       return null;
   }
-  return buildHilbertScope(role, chatId, userId, env);
+  return buildHilbertScope(role, chatId, userId, env, role === "group");
 }
 
 export function sandboxBinding(scope: HilbertScope): string {
   return `sandbox:${scope.role}:${scope.scopeId}:${scope.chatId}:${scope.userId}`;
 }
 
-export function verifiedScopeBinding(auth?: SessionAuthContext | null): string | undefined {
-  const principal = auth?.initiator;
-  if (!principal || principal.authenticator !== "hilbert-sandbox" || !auth?.current) return;
-  const a = principal.attributes;
-  const scope = sandboxScope(
-    String(a.hilbert_role),
-    String(a.hilbert_chat_id),
-    String(a.hilbert_user_id),
-    String(a.chat_type),
-  );
-  if (!scope) return;
+function verifiedSandboxScope(auth: Auth, env: NodeJS.ProcessEnv): HilbertScope | null {
+  const p = auth?.initiator;
+  if (!p || p.authenticator !== "hilbert-sandbox" || !auth?.current) return null;
+  const chatType = readAttr(p, "chat_type") ?? "";
+  const scope = sandboxScope(readAttr(p, "hilbert_role") ?? "", readAttr(p, "hilbert_chat_id") ?? "",
+    readAttr(p, "hilbert_user_id") ?? "", chatType, env);
+  if (!scope) return null;
   const binding = sandboxBinding(scope);
-  for (const p of [principal, auth.current]) {
-    if (
-      p.authenticator !== "hilbert-sandbox" ||
-      p.principalId !== binding ||
-      p.attributes.chat_type !== a.chat_type ||
-      Object.entries(scopeAuthAttributes(scope)).some(([key, value]) => p.attributes[key] !== value)
-    )
-      return;
+  const expected = { ...scopeAuthAttributes(scope), chat_type: chatType };
+  for (const actor of [p, auth.current]) {
+    if (actor.authenticator !== "hilbert-sandbox" || actor.principalType !== "user" ||
+        actor.principalId !== binding || !actor.attributes ||
+        Object.keys(actor.attributes).length !== Object.keys(expected).length ||
+        Object.entries(expected).some(([key, value]) => actor.attributes[key] !== value)) return null;
   }
-  return binding;
+  return scope;
 }
 
-export function isVerifiedOwnerDmAuth(
-  auth: SessionAuthContext | null | undefined,
-  env = process.env,
-): boolean {
-  if (env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return false;
-  const owner = resolveOwnerUserId(env);
-  const principal = auth?.current ?? auth?.initiator;
-  if (!owner || !GUEST_USER_ID_RE.test(owner) ||
-      principal?.authenticator !== "telegram-webhook" || principal.principalType !== "user" ||
-      principal.issuer !== "telegram" || principal.principalId !== `telegram:${owner}`) return false;
-  const a = principal.attributes;
-  if (!a || a.hilbert_role !== "owner" || a.chat_type !== "private" ||
-      a.user_id !== owner || a.chat_id !== owner ||
-      a.hilbert_user_id !== owner || a.hilbert_chat_id !== owner ||
-      "peer_bot_id" in a || "iva_turn" in a || "iva_helper" in a) return false;
-  if (!("bot_id" in a)) return true;
-  const primary = botIdFromToken(env.TELEGRAM_BOT_TOKEN);
-  return primary !== null && a.bot_id === primary;
+export function verifiedScopeBinding(auth?: SessionAuthContext | null, env = process.env): string | undefined {
+  if (env.HILBERT_SANDBOX_SCOPED_AUTH !== "1") return undefined;
+  const scope = verifiedSandboxScope(auth, env);
+  return scope ? sandboxBinding(scope) : undefined;
+}
+
+export function isSandboxOwnerDmAuth(auth: Auth, env = process.env): boolean {
+  if (env.HILBERT_SANDBOX_SCOPED_AUTH !== "1") return false;
+  const scope = verifiedSandboxScope(auth, env);
+  return scope?.actionPrincipal === "owner" && scope.deliveryAudience === "owner_dm";
+}
+
+export function isOwnerFactoryActionAuth(auth: Auth, env = process.env): boolean {
+  const p = auth?.current ?? auth?.initiator;
+  return env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" && p?.authenticator === "telegram-webhook" &&
+    p.principalType === "user" && resolveVerifiedScopeFromAuth(auth, env)?.actionPrincipal === "owner" &&
+    isPrimaryBot(p, env);
+}
+
+export function isVerifiedOwnerDmAuth(auth: Auth, env = process.env): boolean {
+  return readAttr(auth?.current ?? auth?.initiator, "chat_type") === "private" && isOwnerFactoryActionAuth(auth, env);
 }
 
 export function isToolAllowedForHilbertScope(
   toolName: string,
   auth: SessionAuthContext | null,
-  channelKind: string,
+  _channelKind: string,
 ): boolean {
   if (toolName === "manage_access") return isVerifiedOwnerDmAuth(auth);
-  const scoped = process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1";
-  const restrictHostTools = scoped || process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS === "1";
-  if (
-    !restrictHostTools &&
-    !isNonOwnerAuth(auth) &&
-    channelKind !== "channel:telegram" &&
-    channelKind !== "channel:tg-sim"
-  ) {
-    return true;
-  }
-  const principal = auth?.current ?? auth?.initiator ?? null;
-  const role = readAttr(principal, "hilbert_role");
-  const chatType = readAttr(principal, "chat_type");
-  const peerBotId = readAttr(principal, "peer_bot_id");
-
-  if (chatType === "group" || chatType === "supergroup" || (peerBotId && chatType !== "private")) {
-    return GROUP_ALLOWED_TOOLS.has(toolName);
-  }
-  if (!role && scoped) return false;
-  if (!role || role === "owner")
-    return !restrictHostTools || SANDBOX_OWNER_ALLOWED_TOOLS.has(toolName);
-  if (role === "guest_dm") return GUEST_DM_ALLOWED_TOOLS.has(toolName);
-  if (role === "group") return GROUP_ALLOWED_TOOLS.has(toolName);
-  return false;
+  if (toolName === "hq_liaison") return isOwnerFactoryActionAuth(auth) || isSandboxOwnerDmAuth(auth);
+  const audience = resolveDeliveryAudienceFromAuth(auth);
+  if (audience === "unknown") return false;
+  if (audience === "factory_group") return GROUP_ALLOWED_TOOLS.has(toolName);
+  if (audience === "guest_dm") return GUEST_DM_ALLOWED_TOOLS.has(toolName);
+  const restrictHostTools = process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1" ||
+    process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS === "1";
+  return !restrictHostTools || SANDBOX_OWNER_ALLOWED_TOOLS.has(toolName);
 }
 
 /** Recognizes natural addressing of Hilbert by name in Russian or English inside group chats. */

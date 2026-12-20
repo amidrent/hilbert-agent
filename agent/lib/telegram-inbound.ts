@@ -13,9 +13,11 @@ import {
 import { tr } from "./i18n.ts";
 import { consumeGuestQuota } from "./guest-rate-limit.ts";
 import {
+  allowedGroupChatIds,
   buildHilbertScope,
   ensureScopeVault,
   formatGroupContextBlock,
+  isHilbertEnforcementActive,
   isRevokedGroupChat,
   mentionsHilbertName,
   recordGroupContextMessage,
@@ -399,7 +401,7 @@ function buildAuth(
   if (u.username !== undefined) attributes.username = u.username;
   if (!u.isBot && !peerOrigin) attributes.iva_session_limit_auto_continue = "1";
   return {
-    attributes,
+    attributes: Object.freeze(attributes),
     authenticator: "telegram-webhook",
     issuer: isGroup ? `telegram:${msg.chat.id}` : "telegram",
     principalId: isGroup
@@ -701,7 +703,11 @@ export async function runTelegramInbound(
   const allowed = allowedTelegramUsers();
   const isGroupMessage =
     message.chat.type === "group" || message.chat.type === "supergroup";
-  if (peerOrigin && isGroupMessage && isRevokedGroupChat(message.chat.id, env)) return null;
+  if (peerOrigin && isGroupMessage) {
+    const deny = isHilbertEnforcementActive(null, env)
+      ? !allowedGroupChatIds(env).has(message.chat.id) : isRevokedGroupChat(message.chat.id, env);
+    if (deny) return null;
+  }
   const hilbertScope =
     peerOrigin === null
       ? resolveTelegramAccess({
@@ -709,6 +715,7 @@ export async function runTelegramInbound(
           chatType: message.chat.type,
           userId,
           isBot: message.from?.isBot,
+          botId: effects.botId,
         }, env)
       : isGroupMessage
         ? buildHilbertScope(
@@ -716,15 +723,19 @@ export async function runTelegramInbound(
             message.chat.id,
             userId ?? peerOrigin.botId,
             env,
+            true,
           )
         : null;
   if (peerOrigin === null && hilbertScope === null) {
     await noAccessNote(message, effects, allowed.size === 0);
     return null; // дропаем апдейт
   }
-  if (hilbertScope && hilbertScope.role !== "owner") {
-    ensureScopeVault(hilbertScope);
-  }
+  // Only primary owner DMs can use the owner's daily log and media vault.
+  const recordDaily = effects.botId === undefined && peerOrigin === null && hilbertScope?.role === "owner";
+  const mediaScope = !recordDaily && hilbertScope?.role === "owner"
+    ? buildHilbertScope("guest_dm", message.chat.id, hilbertScope.userId, env)
+    : hilbertScope;
+  if (mediaScope && mediaScope.role !== "owner") ensureScopeVault(mediaScope);
 
   const senderLabel = message.from?.username
     ? `@${message.from.username}`
@@ -757,11 +768,6 @@ export async function runTelegramInbound(
       : readTelegramMessageText(partRaw),
   );
   const singleReading = partsRaw.length === 1 ? readings[0] : null;
-  // Only verified owner private messages write into the owner's daily vault log and media vault.
-  const recordDaily =
-    effects.botId === undefined &&
-    peerOrigin === null &&
-    hilbertScope?.role === "owner";
   if (hilbertScope && peerOrigin === null && partsRaw.length === 1) {
     const bypass = zeroLlmBypass(message, effects);
     if (bypass) {
@@ -775,17 +781,15 @@ export async function runTelegramInbound(
   const mediaEffects: TelegramInboundEffects = recordDaily ? effects : {
     ...effects,
     describeImage: (bytes, mime) => {
-      const scope = hilbertScope && hilbertScope.role !== "owner"
-        ? hilbertScope
-        : buildHilbertScope("guest_dm", message.chat.id, userId ?? "");
-      return effects.describeImage(bytes, mime, scope);
+      if (!mediaScope) throw new Error("Missing media scope");
+      return effects.describeImage(bytes, mime, mediaScope);
     },
     chatModelSeesImages: () => Promise.resolve(false),
   };
   const mediaScopeOpts = {
     recordDaily,
-    ...(hilbertScope && hilbertScope.role !== "owner"
-      ? { scopedVaultDir: hilbertScope.vaultDir }
+    ...(mediaScope && mediaScope.role !== "owner"
+      ? { scopedVaultDir: mediaScope.vaultDir }
       : {}),
   };
   const singleLocationContext =

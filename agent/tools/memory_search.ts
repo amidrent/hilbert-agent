@@ -1,16 +1,22 @@
 import { defineTool } from "eve/tools";
 import { z } from "zod";
-import { readFile, stat } from "node:fs/promises";
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
+import type { SessionAuthContext } from "eve";
 import { createHash } from "node:crypto";
 import { join, relative, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
-import { embedTexts, cosine, hasEmbeddingKey } from "../lib/embeddings.js";
-import { cardIndex, cardTitle } from "../lib/card-index.js";
-import { resolveVaultDir } from "@iva/vault-dir";
+import { embedTexts, cosine, hasEmbeddingKey } from "../lib/embeddings.ts";
+import { cardIndex, cardTitle } from "../lib/card-index.ts";
+import { resolveDeliveryAudienceFromAuth } from "../lib/hilbert-scope.ts";
+import { safeReadFileUtf8 } from "../lib/safe-fs.ts";
+import {
+  authorizedRealPath, resolveAuthorizedSearchRoots, safeVaultRelativePath, type AuthorizedSearchRoot,
+} from "../lib/vault-file-search.ts";
 import { vaultDirErrorText } from "../lib/vault-error.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { vaultMarkdownFiles } from "../../packages/vault-walk/index.ts";
+
+export { resolveAuthorizedSearchRoots };
 
 // node:sqlite — встроенный модуль (Node 24+). В ESM нет глобального require, поэтому
 // поднимаем его через createRequire; грузим лениво внутри bm25Search (с fallback, если нет).
@@ -42,19 +48,22 @@ interface Doc {
 
 // Разобранная карточка вместе со СНИМКОМ файла, по которому её узнают в следующий раз.
 interface CachedDoc {
-  mtimeNs: bigint;
-  size: bigint;
+  stamp: string;
   doc: Doc;
 }
 
 // Кэш живёт в модуле: ход агента вызывает поиск по нескольку раз, а vault между вызовами
-// обычно не меняется. Ключ — абсолютный путь файла.
+// обычно не меняется. Ключ включает виртуальный префикс: группа и её проекция — разные документы.
 const docCache = new Map<string, CachedDoc>();
 
 // Счётчики для тестов: сколько карточек реально прочитано с диска и сколько раз собран
 // FTS-индекс. Больше их никто не читает — это единственный способ отличить попадание в
 // кэш от повторной работы, не меряя время.
-export const cacheStats = { fileReads: 0, indexBuilds: 0 };
+export const cacheStats = {
+  fileReads: 0,
+  indexBuilds: 0,
+  get entries() { return docCache.size; },
+};
 
 export interface LoadedDocs {
   docs: Doc[];
@@ -63,24 +72,31 @@ export interface LoadedDocs {
 }
 
 export async function loadDocs(scopeDirs: string[]): Promise<LoadedDocs> {
-  const vault = resolveVaultDir(process.cwd());
-  // scope приходит в тул свободными строками — их пишет МОДЕЛЬ, а её может завести
-  // содержимое чужого сообщения. join(vault, "../..") уводил обход за пределы vault:
-  // поиск читал бы .env, ключи и чужие репозитории, а куски их строк уезжали бы модели
-  // в snippet. Каждый элемент резолвим и берём только те, что лежат внутри корня;
-  // остальные молча отбрасываем — тул целиком построен на мягкой деградации, и ход
-  // из-за кривого scope падать не должен.
-  const root = resolve(vault);
-  const roots = scopeDirs
-    .map((dir) => resolve(root, dir))
-    .filter((abs) => abs === root || abs.startsWith(root + sep));
-  const files: string[] = [];
-  for (const abs of roots) {
-    try {
-      if ((await stat(abs)).isDirectory())
-        files.push(...vaultMarkdownFiles(abs));
-    } catch {
-      /* нет такой директории — пропускаем */
+  return loadAuthorizedDocs(scopeDirs, resolveAuthorizedSearchRoots(null) ?? [], true);
+}
+
+function loadAuthorizedDocs(
+  scopeDirs: string[] | undefined, roots: readonly AuthorizedSearchRoot[], ownerAudience: boolean,
+): LoadedDocs {
+  const fingerprint = createHash("sha256");
+  const visited: string[] = [];
+  const visitedCore = new Set<string>();
+  const files: { root: AuthorizedSearchRoot; candidate: string; core: boolean }[] = [];
+  for (const root of roots) {
+    fingerprint.update(JSON.stringify([root.realRoot, root.prefix])).update("\0");
+    // Model-provided scopes may narrow a grant, never replace it. Check before walking.
+    for (const dir of scopeDirs ?? DEFAULT_DIRS) {
+      if (!safeVaultRelativePath(dir)) continue;
+      const abs = authorizedRealPath(root, resolve(root.realRoot, dir));
+      if (!abs) continue;
+      visited.push(`${root.prefix}\0${abs}${sep}`);
+      for (const candidate of vaultMarkdownFiles(abs)) files.push({ root, candidate, core: false });
+    }
+    if ((!ownerAudience || root.prefix) && (!scopeDirs || scopeDirs.includes("CORE.md"))) {
+      // behavior_rules stores facts as plain Markdown, not frontmatter cards.
+      const candidate = join(root.realRoot, "CORE.md");
+      visitedCore.add(`${root.prefix}\0${candidate}`);
+      files.push({ root, candidate, core: true });
     }
   }
   // Vault меняется и ИЗВНЕ процесса — ночной Brain пишет карточки, `git pull` подтягивает
@@ -90,44 +106,39 @@ export async function loadDocs(scopeDirs: string[]): Promise<LoadedDocs> {
   // с разбором frontmatter, и перечитывается ровно та карточка, чей снимок разъехался.
   const docs: Doc[] = [];
   const seen = new Set<string>();
-  const fingerprint = createHash("sha1").update(vault).update("\n");
-  for (const file of files) {
+  for (const { root, candidate, core } of files) {
+    const file = authorizedRealPath(root, candidate);
+    if (!file || file !== candidate) continue;
+    const key = `${root.prefix}\0${file}`;
+    if (seen.has(key)) continue;
     let stats;
     try {
       stats = statSync(file, { bigint: true });
+      if (!stats.isFile()) continue;
     } catch {
       continue; // файл исчез между обходом и снимком
     }
-    seen.add(file);
-    fingerprint
-      .update(file)
-      .update("\n")
-      .update(String(stats.mtimeNs))
-      .update("\n")
-      .update(String(stats.size))
-      .update("\n");
+    seen.add(key);
+    const stamp = `${stats.ino}:${stats.mtimeNs}:${stats.ctimeNs}:${stats.size}`;
+    fingerprint.update(key).update("\0").update(stamp).update("\0");
 
-    const cached = docCache.get(file);
-    if (
-      cached &&
-      cached.mtimeNs === stats.mtimeNs &&
-      cached.size === stats.size
-    ) {
+    const cached = docCache.get(key);
+    if (cached?.stamp === stamp) {
       docs.push(cached.doc);
       continue;
     }
 
     let text: string;
     try {
-      text = await readFile(file, "utf8");
+      text = safeReadFileUtf8(root.realRoot, file);
     } catch {
       continue;
     }
     cacheStats.fileReads++;
-    const rel = relative(vault, file).split(sep).join("/");
+    const rel = root.prefix + relative(root.realRoot, file).split(sep).join("/");
     // Карточку, которую владелец сломал руками, пропускаем поимённо: одна кривая
     // кавычка не имеет права отменить поиск по всем остальным.
-    const indexed = cardIndex(text, rel);
+    const indexed = core ? { fm: {} as Record<string, string>, meta: "", body: text } : cardIndex(text, rel);
     if (indexed === null) continue;
     const { fm, meta, body } = indexed;
     const parts = splitHistory(body);
@@ -142,15 +153,20 @@ export async function loadDocs(scopeDirs: string[]): Promise<LoadedDocs> {
       confidence: (fm.confidence || "").toUpperCase(),
       source: fm.source || "",
     };
-    docCache.set(file, { mtimeNs: stats.mtimeNs, size: stats.size, doc });
+    docCache.set(key, { stamp, doc });
     docs.push(doc);
   }
   // Удалённая карточка не должна держать память вечно. Чистим только то, что лежит в
   // просмотренных сейчас каталогах: вызов с узким scope не обязан выбрасывать из кэша
   // карточки, на которые он просто не смотрел.
-  for (const file of docCache.keys())
-    if (!seen.has(file) && roots.some((dir) => file.startsWith(dir + sep)))
-      docCache.delete(file);
+  // Only owner DM searches see the complete set of live group projections.
+  const activePrefixes = ownerAudience && roots.length ? new Set(roots.map(({ prefix }) => prefix)) : null;
+  for (const key of docCache.keys()) {
+    if (seen.has(key)) continue;
+    const revoked = activePrefixes && key.startsWith("factory-group:") &&
+      !activePrefixes.has(key.slice(0, key.indexOf("\0")));
+    if (revoked || visitedCore.has(key) || visited.some((dir) => key.startsWith(dir))) docCache.delete(key);
+  }
 
   return { docs, signature: fingerprint.digest("hex") };
 }
@@ -293,12 +309,12 @@ function isVectorIndex(value: unknown): value is Record<string, number[]> {
 }
 
 // Читаем ночной adjacency-граф (scripts/memory/graph.ts). ASSISTANT_GRAPH_PATH — override для тестов.
-function loadGraph(): GraphNodes {
-  const path =
-    process.env.ASSISTANT_GRAPH_PATH ||
-    join(resolveVaultDir(process.cwd()), ".graph", "vault-graph.json");
+function loadGraph(owner: AuthorizedSearchRoot): GraphNodes {
+  const path = authorizedRealPath(owner, resolve(process.env.ASSISTANT_GRAPH_PATH ||
+    join(owner.realRoot, ".graph", "vault-graph.json")));
+  if (!path) return {};
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const parsed: unknown = JSON.parse(safeReadFileUtf8(owner.realRoot, path));
     if (!isRecord(parsed)) return {};
     return isGraphNodes(parsed.nodes) ? parsed.nodes : {};
   } catch (error) {
@@ -344,12 +360,11 @@ function bfsDistances(
 // --- Плагин: dense-слой + RRF (только MEMORY_SEARCH_MODE=hybrid) --------------------------
 
 // Персистентный индекс эмбеддингов (сайдкар vault/.index/embeddings.json), строит embed-index.ts.
-function loadEmbedIndex(): Record<string, number[]> | null {
+function loadEmbedIndex(owner: AuthorizedSearchRoot): Record<string, number[]> | null {
   try {
-    const raw = readFileSync(
-      join(resolveVaultDir(process.cwd()), ".index", "embeddings.json"),
-      "utf8",
-    );
+    const path = authorizedRealPath(owner, join(owner.realRoot, ".index", "embeddings.json"));
+    if (!path) return null;
+    const raw = safeReadFileUtf8(owner.realRoot, path);
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return null;
     return isVectorIndex(parsed.vectors) ? parsed.vectors : null;
@@ -363,12 +378,13 @@ function loadEmbedIndex(): Record<string, number[]> | null {
 
 // Dense-ранжирование: эмбеддинг ЗАПРОСА (1 вызов) + косинус к закэшированным векторам карточек.
 async function denseRanked(
+  owner: AuthorizedSearchRoot,
   query: string,
   docs: Doc[],
   limit: number,
   signal?: AbortSignal,
 ): Promise<string[] | null> {
-  const index = loadEmbedIndex();
+  const index = loadEmbedIndex(owner);
   if (!index) return null;
   const [qvec] = await embedTexts([query], { signal });
   if (!qvec) return null;
@@ -589,6 +605,7 @@ function rankByBm25(
 // Плагин: hybrid = BM25 ⊕ dense через RRF. Только при MEMORY_SEARCH_MODE=hybrid и наличии
 // ключа/индекса. Любой сбой (нет ключа/индекса, сеть, отмена хода) → тихо остаёмся на чистом BM25.
 async function mergeDense(
+  owner: AuthorizedSearchRoot,
   ranked: string[],
   engine: string,
   input: { query: string; docs: Doc[]; topN: number; signal?: AbortSignal },
@@ -597,6 +614,7 @@ async function mergeDense(
     return { ranked, engine };
   try {
     const dense = await denseRanked(
+      owner,
       input.query,
       input.docs,
       input.topN * 4,
@@ -678,6 +696,7 @@ const INACTIVE = "inactive";
 
 // Link-distance реранк: якоря = топ-3 BM25-хита; BFS даёт близость каждой карточки к теме.
 function scoreHits(input: {
+  owner?: AuthorizedSearchRoot;
   ranked: string[];
   engine: string;
   docs: Doc[];
@@ -686,7 +705,7 @@ function scoreHits(input: {
   history: boolean;
 }): MemoryAnswer {
   const K = 60;
-  const graph = loadGraph();
+  const graph = input.owner ? loadGraph(input.owner) : {};
   const anchors = input.ranked.slice(0, 3).map((p) => p.replace(/\.md$/, ""));
   const dist = bfsDistances(graph, anchors, 2);
   const baseScore = baseScores(input.ranked, dist, K);
@@ -737,26 +756,28 @@ async function searchMemoryInner(
     scope?: string[];
     history?: boolean;
   },
+  auth: SessionAuthContext | null | undefined,
   signal?: AbortSignal,
 ): Promise<MemoryAnswer> {
+  const roots = resolveAuthorizedSearchRoots(auth);
+  if (!roots) return { ok: false, error: "unauthorized_scope", count: 0, hits: [] };
+  const owner = resolveDeliveryAudienceFromAuth(auth) === "owner_dm" ? roots[0] : undefined;
   const parsed = tokenizeQuery(query);
   if ("rejected" in parsed) return parsed.rejected;
   const past =
     history ?? queryWords(query).some((word) => HISTORY_WORDS.test(word));
   const topN = limit ?? 12;
-  const { docs, signature } = await loadDocs(
-    scope && scope.length ? scope : DEFAULT_DIRS,
+  const { docs, signature } = loadAuthorizedDocs(
+    scope?.length ? scope : undefined, roots, !!owner,
   );
   if (docs.length === 0)
     return { count: 0, hits: [] as Hit[], note: "vault пуст или недоступен" };
   const bm25 = rankByBm25(docs, signature, parsed.tokens, topN, past);
-  const merged = await mergeDense(bm25.ranked, bm25.engine, {
-    query,
-    docs,
-    topN,
-    signal,
-  });
+  const merged = owner
+    ? await mergeDense(owner, bm25.ranked, bm25.engine, { query, docs, topN, signal })
+    : bm25;
   return scoreHits({
+    owner,
     ranked: merged.ranked,
     engine: merged.engine,
     docs,
@@ -766,7 +787,7 @@ async function searchMemoryInner(
   });
 }
 
-export default defineTool({
+export const memorySearchTool = defineTool({
   description:
     "Поиск по долговременной памяти (карточки и саммари) вместо grep — первым делом " +
     "на «что я знаю про X», «как звали…», «когда решили…». Клади в ОДИН запрос все " +
@@ -800,6 +821,8 @@ export default defineTool({
   execute: searchMemory,
 });
 
+export default memorySearchTool;
+
 /**
  * Точка входа тула: неверная настройка каталога вольта — отказ `ok:false` с текстом
  * резолвера, а не исключение на границе фреймворка. ctx — контекст хода от eve:
@@ -812,10 +835,10 @@ export async function searchMemory(
     scope?: string[];
     history?: boolean;
   },
-  ctx?: { abortSignal?: AbortSignal },
+  ctx?: { abortSignal?: AbortSignal; session?: { auth?: SessionAuthContext | null } },
 ): Promise<MemoryAnswer> {
   try {
-    return await searchMemoryInner(input, ctx?.abortSignal);
+    return await searchMemoryInner(input, ctx?.session?.auth, ctx?.abortSignal);
   } catch (error) {
     const text = vaultDirErrorText(error);
     if (text !== null)

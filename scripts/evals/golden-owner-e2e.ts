@@ -583,28 +583,41 @@ export function ownerTransportProof(window: readonly TransportRow[], key: TurnKe
 
 export async function guestPolicyProof(data: string) {
   const { resolveNonOwnerStepModel, stepModelChoice } = await import("../../agent/agent.ts");
-  const env = { ASSISTANT_DATA_DIR: data };
-  for (const [role, allowed] of [["guest_dm", GUEST_DM_ALLOWED_TOOLS], ["group", GROUP_ALLOWED_TOOLS]] as const) {
-    const id = String(GUEST_USER_ID);
-    const scope = buildHilbertScope(role, role === "group" ? "-9" : id, id, env);
-    const auth = { initiator: null, current: {
-      principalId: scope.scopeId, authenticator: "telegram-webhook", attributes: scopeAuthAttributes(scope),
-    } };
-    const allowedHere = (tool: string) => isToolAllowedForHilbertScope(tool, auth, "channel:telegram");
-    requireProof(allowed.size === EXPECTED_GUEST_TOOLS.size && [...EXPECTED_GUEST_TOOLS].every((tool) =>
-      allowed.has(tool) && allowedHere(tool)) && !["hq_liaison", "bash", "read_file"].some(allowedHere),
-    "guest tool allowlist drift");
-    const base = stepModelChoice({ session: { id: "probe", auth } });
-    for (const provider of ["custom", "antigravity", "claude"]) {
-      let rejected = false;
-      try {
-        resolveNonOwnerStepModel(auth, base, { ...env, HILBERT_GUEST_PROVIDER: provider });
-      } catch (error) {
-        rejected = error instanceof Error && error.message === (provider === "custom"
-          ? "Missing guest API key" : "Non-owner CLI provider forbidden");
+  const previous = process.env;
+  const id = String(GUEST_USER_ID), groupId = "-9";
+  // Tool policy reads process.env. Keep the synchronous probe on the same keyless ACL as model selection.
+  try {
+    process.env = {
+      ASSISTANT_DATA_DIR: data, HILBERT_ENABLED: "1", OWNER_USER_ID: String(OWNER),
+      TELEGRAM_ALLOWED_USER_IDS: `${OWNER},${id}`, TELEGRAM_ALLOWED_GROUP_IDS: groupId,
+    };
+    for (const [role, allowed] of [["guest_dm", GUEST_DM_ALLOWED_TOOLS], ["group", GROUP_ALLOWED_TOOLS]] as const) {
+      const group = role === "group";
+      const chatId = group ? groupId : id;
+      const issuer = group ? `telegram:${chatId}` : "telegram";
+      const scope = buildHilbertScope(role, chatId, id);
+      const auth = { initiator: null, current: {
+        authenticator: "telegram-webhook", issuer, principalId: `${issuer}:${id}`, principalType: "user",
+        attributes: { ...scopeAuthAttributes(scope), chat_id: chatId, user_id: id, chat_type: group ? "group" : "private" },
+      } };
+      const allowedHere = (tool: string) => isToolAllowedForHilbertScope(tool, auth, "channel:telegram");
+      requireProof(allowed.size === EXPECTED_GUEST_TOOLS.size && [...EXPECTED_GUEST_TOOLS].every((tool) =>
+        allowed.has(tool) && allowedHere(tool)) && !["hq_liaison", "bash", "read_file"].some(allowedHere),
+      "guest tool allowlist drift");
+      const base = stepModelChoice({ session: { id: "probe", auth } });
+      for (const provider of ["custom", "antigravity", "claude"]) {
+        let rejected = false;
+        try {
+          resolveNonOwnerStepModel(auth, base, { ...process.env, HILBERT_GUEST_PROVIDER: provider });
+        } catch (error) {
+          rejected = error instanceof Error && error.message === (provider === "custom"
+            ? "Missing guest API key" : "Non-owner CLI provider forbidden");
+        }
+        requireProof(rejected, "guest model did not fail closed");
       }
-      requireProof(rejected, "guest model did not fail closed");
     }
+  } finally {
+    process.env = previous;
   }
 }
 

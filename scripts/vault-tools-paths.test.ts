@@ -20,6 +20,7 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
 import type { ToolContext } from "eve/tools";
+import { buildHilbertScope, revokeGroupAccess, scopeAuthAttributes } from "../agent/lib/hilbert-scope.ts";
 import { settled } from "./fixtures/tool-result.ts";
 
 const VAULT = mkdtempSync(join(tmpdir(), "iva-paths-"));
@@ -127,14 +128,14 @@ test("путь из memory_search открывается read_file без ENOENT
   const read = settled(
     await readFileTool.execute({ path: hit }, testToolContext("read_file")),
   );
-  assert.ok(read.content.includes("Кинолаб"));
+  assert.ok("content" in read && read.content.includes("Кинолаб"));
 });
 
 test("read_file принимает и абсолютный путь", async () => {
   const read = settled(
     await readFileTool.execute({ path: CARD }, testToolContext("read_file")),
   );
-  assert.ok(read.content.includes("Иван Петров"));
+  assert.ok("content" in read && read.content.includes("Иван Петров"));
 });
 
 const SYMLINK_LAYOUT = mkdtempSync(join(tmpdir(), "iva-symlink-paths-"));
@@ -255,6 +256,7 @@ test("read_file, grep и glob принимают путь с префиксом 
       ),
     ),
   ]);
+  assert.ok("content" in read);
   assert.match(String(read.content), /T57/);
   assert.equal(grep.count, 1, `grep: ${JSON.stringify(grep)}`);
   assert.deepEqual(glob, ["alias.md", "needle.md"]);
@@ -275,6 +277,7 @@ test("read_file не читает одноимённый файл проекта
     );
     assert.equal(res.ok, false);
     assert.match(String(res.error), /ENOENT/u);
+    assert.ok("content" in res);
     assert.doesNotMatch(res.content, /только в проекте/u);
   } finally {
     rmSync(projectOnly, { force: true });
@@ -302,6 +305,7 @@ test("настоящий vault/vault/ внутри vault по-прежнему �
         ),
       ),
     ]);
+    assert.ok("content" in read);
     assert.equal(read.content, "вложенный T99\n");
     assert.equal(grep.count, 1, `grep: ${JSON.stringify(grep)}`);
     assert.equal(basename(grep.matches[0].file), "inner.md");
@@ -309,6 +313,61 @@ test("настоящий vault/vault/ внутри vault по-прежнему �
     rmSync(topFile, { force: true });
     rmSync(nested, { recursive: true, force: true });
   }
+});
+
+test("Hilbert reads a symlinked owner vault and virtual group files, never nested guest stores or escaped aliases", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hilbert-paths-"));
+  const real = join(root, "storage");
+  const vault = join(root, "vault");
+  const group = join(real, "scopes", "group--3");
+  const guest = join(real, "scopes", "dm-2");
+  const previous = process.env;
+  process.env = { HILBERT_ENABLED: "1", OWNER_USER_ID: "1", TELEGRAM_ALLOWED_USER_IDS: "1,2",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-3,-4,-5", ASSISTANT_VAULT_DIR: vault, ASSISTANT_DATA_DIR: real };
+  t.after(() => { process.env = previous; rmSync(root, { recursive: true, force: true }); });
+  for (const dir of [real, group, guest]) mkdirSync(dir, { recursive: true });
+  symlinkSync(real, vault);
+  symlinkSync(guest, join(real, "scopes", "group--4"));
+  symlinkSync(guest, join(real, "alias"));
+  symlinkSync(real, join(group, "parent"));
+  symlinkSync(guest, join(group, "sibling"));
+  for (const [dir, value] of [[real, "Owner"], [group, "Group"], [guest, "Guest"]])
+    writeFileSync(join(dir, "CORE.md"), value);
+
+  const context = (chat: string, user: string) => {
+    const grouped = chat.startsWith("-");
+    const scope = buildHilbertScope(grouped ? "group" : user === "1" ? "owner" : "guest_dm", chat, user);
+    const issuer = grouped ? `telegram:${chat}` : "telegram";
+    const current = { authenticator: "telegram-webhook", principalType: "user", issuer, principalId: `${issuer}:${user}`,
+      attributes: { ...scopeAuthAttributes(scope), chat_type: grouped ? "group" : "private", chat_id: chat, user_id: user } };
+    const ctx = testToolContext("read_file");
+    return { ...ctx, session: { ...ctx.session, auth: { current, initiator: current } } };
+  };
+  const read = (ctx: ToolContext, path: string) => readFileTool.execute({ path }, ctx);
+  const owner = context("1", "1"), member = context("-3", "1"), visitor = context("2", "2");
+  const expect = async (ctx: ToolContext, path: string, text: string) => {
+    const result = await read(ctx, path);
+    assert.ok("content" in result && result.content === text, path);
+  };
+  const deny = async (ctx: ToolContext, path: string) => {
+    assert.deepEqual(await read(ctx, path), { ok: false, error: "unauthorized_scope" }, path);
+  };
+  for (const path of ["CORE.md", join(real, "CORE.md"), join(vault, "CORE.md")]) await expect(owner, path, "Owner");
+  await expect(member, "CORE.md", "Group");
+  await expect(visitor, "CORE.md", "Guest");
+  await expect(owner, "factory-group:-3/CORE.md", "Group");
+  for (const path of ["factory-group:dm-2/CORE.md", "factory-group:-4/CORE.md", "factory-group:-5/CORE.md",
+    "factory-group:-3/../dm-2/CORE.md", "factory-group:-3/sibling/CORE.md", "scopes/dm-2/CORE.md",
+    join(guest, "CORE.md"), "alias/CORE.md", `factory-group:-3/${join(guest, "CORE.md")}`]) await deny(owner, path);
+  for (const path of ["parent/CORE.md", "sibling/CORE.md", join(real, "CORE.md"), "../dm-2/CORE.md",
+    "factory-group:-3/CORE.md"]) await deny(member, path);
+  await deny(visitor, join(group, "CORE.md"));
+  await deny(context("-4", "1"), "CORE.md");
+  await deny(testToolContext("read_file"), "CORE.md");
+  assert.ok(revokeGroupAccess("-3"));
+  for (const path of ["factory-group:-3/CORE.md", join(group, "CORE.md"), "scopes/group--3/CORE.md"])
+    await deny(owner, path);
+  await deny(member, "CORE.md");
 });
 
 const RESOLVER_SEED = 20260923;

@@ -8,6 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 import { resolveDataDir } from "@iva/data-dir";
 import { resolveVaultDir } from "@iva/vault-dir";
+import type { SessionAuthContext } from "eve";
+import {
+  buildHilbertScope, GUEST_USER_ID_RE, isOwnerUserId, resolveDeliveryAudienceFromAuth, scopeAuthAttributes,
+} from "#lib/hilbert-scope.ts";
 import { readPluginEnv } from "#lib/plugin-config.ts";
 import { expandPluginPlaceholders, readPlugin } from "#lib/plugin-reader.ts";
 import {
@@ -131,13 +135,7 @@ type StandardToolSchema = {
 type ToolTurnContext = {
   readonly abortSignal: AbortSignal;
   readonly session: {
-    readonly auth: {
-      readonly initiator: null;
-      readonly current: {
-        readonly authenticator: string;
-        readonly attributes: Readonly<Record<string, unknown>>;
-      } | null;
-    };
+    readonly auth: SessionAuthContext;
   };
 };
 
@@ -315,7 +313,7 @@ function formatValidationIssues(
   return `Invalid arguments for ${toolName}: ${lines.join("; ")}`;
 }
 
-function buildTurnContext(
+export function buildTurnContext(
   options: IvaToolsDispatcherOptions,
   signal?: AbortSignal,
 ): ToolTurnContext {
@@ -331,7 +329,13 @@ function buildTurnContext(
     };
   }
 
-  const attributes: Record<string, unknown> = { chat_id: chatId };
+  const ownerDm = GUEST_USER_ID_RE.test(chatId) && isOwnerUserId(chatId);
+  const attributes: Record<string, string> = { chat_id: chatId };
+  if (ownerDm) {
+    Object.assign(attributes, scopeAuthAttributes(buildHilbertScope("owner", chatId, chatId)), {
+      chat_type: "private", user_id: chatId,
+    });
+  } else if (chatId.startsWith("-")) attributes.chat_type = "group";
   if (threadId) attributes.message_thread_id = threadId;
   if (botId) attributes.bot_id = botId;
   return {
@@ -339,7 +343,10 @@ function buildTurnContext(
     session: {
       auth: {
         initiator: null,
-        current: { authenticator: "telegram-webhook", attributes },
+        current: {
+          authenticator: "telegram-webhook", attributes, principalId: `telegram:${chatId}`,
+          ...(ownerDm ? { issuer: "telegram", principalType: "user" } : {}),
+        },
       },
     },
   };
@@ -419,6 +426,8 @@ export function createIvaToolsDispatcher(
 
       try {
         const ctx = buildTurnContext(options, signal);
+        if (process.env.HILBERT_ENABLED === "1" && resolveDeliveryAudienceFromAuth(ctx.session.auth) === "unknown")
+          throw new Error("unauthorized_scope");
         const result = await tool.run(validated.value, ctx);
         const text = serializeToolOutput(result);
         return isToolErrorResult(result)
