@@ -25,6 +25,7 @@ const noise = new RegExp(
     /(?:активных правил|доступно инструментов)\s*:?\s*\d+/u,
     /(?:·\s*)?(?:буфер\s*)?\b\d+\/20\b|бот\s*·\s*(?:владелец|гость)/u,
     /\b(?:sandbox:)?(?:owner|guest_dm|dm|group):[-:\d\w]+|(?:scope(?:Id)?|скоуп)\s*[:=]\s*\S+/u,
+    /\b(?:hilbert_)?(?:action_principal|delivery_audience)\b(?:\s*[:=]\s*[\w-]+)?/u,
     /\bHTTP(?:\/\d+(?:\.\d+)?| error)?\s*[:=]?\s*\d{3}\b/u,
     /^\s*at\s+.*(?:\d+:\d+|node:.*)$|\b(?:Type|Syntax|Range|Reference)?Error:.*/u,
     /\b(?:web_search|web_fetch|second_brain|behavior_rules|generate_image|hq_liaison|ask_question|memory_search|write_card|send_gif|send_voice|load_skill)\b/u,

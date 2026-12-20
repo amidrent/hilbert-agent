@@ -1,10 +1,14 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { GROUP_ALLOWED_TOOLS, GUEST_DM_ALLOWED_TOOLS, isVerifiedOwnerDmAuth, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
+import {
+  GROUP_ALLOWED_TOOLS, GUEST_DM_ALLOWED_TOOLS, isOwnerFactoryActionAuth, isVerifiedOwnerDmAuth,
+  resolveVerifiedScopeFromAuth,
+} from "../lib/hilbert-scope.ts";
 
-function toolBoundary(tools: ReadonlySet<string>): string {
-  return `Only these tools are allowed: ${[...tools].join(", ")}. Use second_brain only for read-only access to public projects. Never use host or owner tools.`;
+function toolBoundary(tools: ReadonlySet<string>, factoryAction = false): string {
+  const names = factoryAction ? [...tools, "hq_liaison"] : [...tools];
+  return `Only these tools are allowed: ${names.join(", ")}. Use second_brain only for read-only access to the shared project. Never use host tools.`;
 }
 
 let cachedSoul: { path: string; mtimeMs: number; text: string } | undefined;
@@ -25,11 +29,12 @@ export function loadHilbertSoul(
 export default defineDynamic({
   events: {
     "turn.started": (_event, ctx) => {
-      const scope = resolveScopeFromAuth(ctx.session.auth);
-      const soul = scope.role === "owner" ? loadHilbertSoul()
+      const scope = resolveVerifiedScopeFromAuth(ctx.session?.auth);
+      if (!scope) return defineInstructions({ markdown: "" });
+      const soul = scope.deliveryAudience === "owner_dm" ? loadHilbertSoul()
         : loadHilbertSoul().replace(" или (для владельца при сложных карточках) `write_card`", "");
 
-      if (scope.role === "owner") {
+      if (scope.deliveryAudience === "owner_dm") {
         return defineInstructions({
           markdown: [
             soul,
@@ -40,7 +45,7 @@ export default defineDynamic({
         });
       }
 
-      if (scope.role === "guest_dm") {
+      if (scope.deliveryAudience === "guest_dm") {
         return defineInstructions({
           markdown: [
             soul,
@@ -51,11 +56,15 @@ export default defineDynamic({
         });
       }
 
+      const factoryAction = isOwnerFactoryActionAuth(ctx.session.auth);
       return defineInstructions({
         markdown: [
           soul,
           `## Scope: Group Chat (${scope.scopeId})`,
-          toolBoundary(GROUP_ALLOWED_TOOLS),
+          toolBoundary(GROUP_ALLOWED_TOOLS, factoryAction),
+          ...(factoryAction ? [
+            "The verified owner may use `hq_liaison` for factory reads and staging only. Confirm dispatch in private DM. Memory is still limited to this group and shared Second Brain.",
+          ] : []),
           "Strict privacy boundary: this is a shared group chat. Never disclose the owner's private data, host paths, or credentials. Keep replies crisp (1-3 sentences unless asked for depth), respect this group's `behavior_rules`, and avoid long chains of bot-to-bot replies.",
         ].join("\n\n"),
       });

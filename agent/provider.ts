@@ -916,10 +916,18 @@ export function makeTextModel(options: {
 }) {
   const targetProvider = options.provider ?? providerName;
   const targetModel = options.model ?? providerConfig.textModel;
+  const env = options.env ?? process.env;
+  const nonOwnerSandbox = env.HILBERT_NON_OWNER_SANDBOX === "1";
+  let sessionId = options.sessionId;
+  if (nonOwnerSandbox) {
+    if (!env.ASSISTANT_VAULT_DIR) throw new Error("Missing scoped vault");
+    // Never share an upstream prompt-cache key with a DM, even for pre-session vision.
+    sessionId = createHash("sha256").update(`${env.ASSISTANT_VAULT_DIR}\0${sessionId ?? ""}`).digest("hex");
+  }
   return wrapLanguageModel({
     model: makeBareTextModel(
       targetModel,
-      options.sessionId,
+      sessionId,
       options.usage,
       targetProvider,
       options.env,
@@ -927,8 +935,8 @@ export function makeTextModel(options: {
     middleware: [
       repeatGuardMiddleware,
       attachImagesMiddleware(options.chatModelSeesImages, {
-        vaultDir: options.env?.ASSISTANT_VAULT_DIR,
-        nonOwnerSandbox: options.env?.HILBERT_NON_OWNER_SANDBOX === "1",
+        vaultDir: env.ASSISTANT_VAULT_DIR,
+        nonOwnerSandbox,
       }),
       toolSchemaRetryMiddleware,
       ...(targetProvider === "claude" || targetProvider === "antigravity"
@@ -1178,8 +1186,13 @@ function makeBareTextModel(
   // (stream-json), потому что API-адреса у неё нет вовсе.
   // Antigravity — официальный немодифицированный `agy acp` (ACP v1, ADR-0034).
   // Go выбирает провод явно; остальные API-ключи говорят chat/completions.
-  if (env.HILBERT_NON_OWNER_SANDBOX === "1" && (targetProvider === "antigravity" || targetProvider === "claude"))
-    throw new Error("Non-owner CLI provider forbidden");
+  if (env.HILBERT_NON_OWNER_SANDBOX === "1") {
+    if (targetProvider === "antigravity" || targetProvider === "claude")
+      throw new Error("Non-owner CLI provider forbidden");
+    const { baseURL } = providerEndpoint(targetProvider, env);
+    if (!URL.canParse(baseURL) || new URL(baseURL).protocol !== "https:")
+      throw new Error("Guest model requires an HTTPS endpoint");
+  }
   if (targetProvider === "codex") return makeCodexModel(model, sessionId, env);
   if (targetProvider === "claude")
     return makeClaudeCliModel(model, {

@@ -20,7 +20,8 @@ import manageAccess from "./manage_access.ts";
 const owner: AuthPrincipal = {
   authenticator: "telegram-webhook", principalId: "telegram:1", principalType: "user", issuer: "telegram",
   attributes: {
-    hilbert_role: "owner", chat_type: "private", user_id: "1", chat_id: "1",
+    hilbert_role: "owner", hilbert_action_principal: "owner", hilbert_delivery_audience: "owner_dm",
+    chat_type: "private", user_id: "1", chat_id: "1",
     hilbert_user_id: "1", hilbert_chat_id: "1",
   },
 };
@@ -109,9 +110,14 @@ void test("real Telegram inbound proof exposes manage_access to the owner in the
   assert.ok(real?.auth);
   const guest = { ...owner, principalId: "telegram:2", attributes: {
     ...owner.attributes, user_id: "2", chat_id: "2", hilbert_user_id: "2", hilbert_chat_id: "2", hilbert_role: "guest_dm",
+    hilbert_action_principal: "guest", hilbert_delivery_audience: "guest_dm",
   } };
-  const group = { ...guest, attributes: { ...guest.attributes, chat_type: "group", hilbert_role: "group", hilbert_chat_id: "-4" } };
-  for (const principal of [real.auth, { ...owner, authenticator: "iva-bearer" }, guest, group]) {
+  const group = { ...guest, issuer: "telegram:-4", principalId: "telegram:-4:2", attributes: {
+    ...guest.attributes, chat_type: "group", chat_id: "-4", hilbert_role: "group", hilbert_chat_id: "-4",
+    hilbert_action_principal: "member", hilbert_delivery_audience: "factory_group",
+  } };
+  const service = { authenticator: "iva-bearer", principalType: "service", principalId: "iva-internal-client", attributes: {} };
+  for (const principal of [real.auth, service, guest, group]) {
     const auth = { initiator: principal, current: principal };
     const expected: boolean = principal === real.auth;
     const channelKind = principal.authenticator === "iva-bearer" ? "http" : "channel:telegram";

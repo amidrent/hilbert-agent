@@ -8,8 +8,10 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { MCP_SCHEMA_URL, PLUGIN_SCHEMA_URL } from "#lib/plugin-reader.ts";
+import { isVerifiedOwnerDmAuth, resolveDeliveryAudienceFromAuth } from "#lib/hilbert-scope.ts";
 import {
   buildAcpMcpServerSpecs,
+  buildTurnContext,
   createIvaToolsDispatcher,
   handleMcpLine,
   IVA_TOOLS_SERVER_NAME,
@@ -18,6 +20,23 @@ import {
   type IvaToolsDispatcher,
   type JsonRpcResponse,
 } from "./iva-acp-tools-mcp.ts";
+
+test("ACP authenticates only the configured positive owner DM, including DM topics", (t) => {
+  const previous = process.env;
+  process.env = { HILBERT_ENABLED: "1", OWNER_USER_ID: "11" };
+  t.after(() => { process.env = previous; });
+  const auth = buildTurnContext({ chatId: "11", threadId: "3" }).session.auth;
+  assert.equal(auth.current?.attributes.message_thread_id, "3");
+  assert.equal(isVerifiedOwnerDmAuth(auth), true);
+  assert.equal(resolveDeliveryAudienceFromAuth(auth), "owner_dm");
+  for (const chatId of ["", "12", "-11", "0"]) {
+    const other = buildTurnContext({ chatId }).session.auth;
+    assert.equal(other.current?.attributes.hilbert_role, undefined);
+    assert.equal(resolveDeliveryAudienceFromAuth(other), "unknown");
+  }
+  process.env.OWNER_USER_ID = "-11";
+  assert.equal(buildTurnContext({ chatId: "-11" }).session.auth.current?.attributes.hilbert_role, undefined);
+});
 
 const MCP_SCRIPT = fileURLToPath(
   new URL("./iva-acp-tools-mcp.ts", import.meta.url),

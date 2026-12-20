@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { dataDir } from "../lib/data-dir.ts";
-import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
+import { isOwnerFactoryActionAuth, isSandboxOwnerDmAuth, resolveDeliveryAudienceFromAuth } from "../lib/hilbert-scope.ts";
 
 const DRAFT_TTL_MS = 30 * 60_000;
 
@@ -280,6 +280,7 @@ export async function executeHqLiaison(
   },
   options: {
     readonly isOwner: boolean;
+    readonly inGroupChat?: boolean;
     readonly signal?: AbortSignal;
     readonly env?: NodeJS.ProcessEnv;
     readonly fetchImpl?: typeof fetch;
@@ -288,6 +289,8 @@ export async function executeHqLiaison(
   if (!options.isOwner) {
     return { ok: false, error: "HQ / CTO liaison is restricted to owner chats." };
   }
+  const { inGroupChat = false } = options;
+  if (inGroupChat && input.action === "send_brief") return { ok: false, error: "owner_dm_required" };
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const endpoint = resolveHqEndpoint(env);
@@ -333,9 +336,9 @@ export async function executeHqLiaison(
         title: draft.title,
         summary: draft.summary,
       },
-      ...(isSandbox(env)
-        ? {}
-        : {
+      ...(inGroupChat
+        ? { next_step: "Show the preview only. Ask the owner to confirm dispatch in private DM (owner_dm)." }
+        : isSandbox(env) ? {} : {
             telegram_buttons: `<tg-button-row><tg-button type="callback_data" data="hq:send:${draft.token}">Отправить в Штаб</tg-button><tg-button type="callback_data" style="danger" data="hq:cancel:${draft.token}">Отмена</tg-button></tg-button-row>`,
             next_step:
               "Show this brief preview to the owner with the exact telegram_buttons markup above. Dispatch executes server-side ONLY when the owner taps the confirmation button in private DM (models cannot self-approve).",
@@ -551,7 +554,8 @@ export default defineTool({
   }),
   async execute(input, ctx) {
     return executeHqLiaison(input, {
-      isOwner: !isNonOwnerAuth(ctx.session.auth),
+      isOwner: isOwnerFactoryActionAuth(ctx.session.auth) || isSandboxOwnerDmAuth(ctx.session.auth),
+      inGroupChat: resolveDeliveryAudienceFromAuth(ctx.session.auth) === "factory_group",
       signal: ctx.abortSignal,
     });
   },

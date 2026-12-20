@@ -41,8 +41,13 @@ export async function describeImage(
   // scope attributes, never a CLI model or the owner's vision probe.
   if (scope && scope.role !== "owner") {
     const { resolveNonOwnerStepModel, stepModelChoice } = await import("./agent.ts");
+    const group = scope.deliveryAudience === "factory_group";
+    const issuer = group ? `telegram:${scope.chatId}` : "telegram";
     const auth = { initiator: null, current: {
-      authenticator: "telegram-webhook", principalId: scope.scopeId, attributes: scopeAuthAttributes(scope),
+      authenticator: "telegram-webhook", issuer, principalId: `${issuer}:${scope.userId}`,
+      principalType: scope.actionPrincipal === "member" ? "service" : "user",
+      attributes: { ...scopeAuthAttributes(scope), chat_type: group ? "group" : "private",
+        chat_id: scope.chatId, user_id: scope.userId },
     } };
     const { choice, env } = resolveNonOwnerStepModel(auth, stepModelChoice({ session: { id: "", auth } }));
     if (!env) throw new Error("Invalid non-owner vision scope");

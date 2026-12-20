@@ -8,7 +8,7 @@ import {
   removeBehaviorRule,
   replaceBehaviorRules,
 } from "../lib/hilbert-behavior.ts";
-import { resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
+import { resolveVerifiedScopeFromAuth } from "../lib/hilbert-scope.ts";
 
 // Osinara-style dynamic memory & behavior control:
 // - Standing style/behavior rules go into an always-on rules file re-read every turn
@@ -39,7 +39,8 @@ export default defineTool({
       .describe("Full list of replacement rules (only for replace_rules)."),
   }),
   execute: ({ action, text, rules }, ctx) => {
-    const scope = resolveScopeFromAuth(ctx.session.auth);
+    const scope = resolveVerifiedScopeFromAuth(ctx.session.auth);
+    if (!scope) return { ok: false, error: "unauthorized_scope" };
 
     switch (action) {
       case "list": {

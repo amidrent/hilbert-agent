@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { isRecord } from "../../packages/guards/index.ts";
-import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
+import { resolveDeliveryAudienceFromAuth } from "../lib/hilbert-scope.ts";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const MAX_OUTPUT_BYTES = 10 * 1024;
@@ -709,8 +709,13 @@ export default defineTool({
     id: z.string().max(128).optional().describe("Record ID (for action=cite)"),
   }),
   async execute(input, ctx) {
+    const audience = resolveDeliveryAudienceFromAuth(ctx.session.auth);
+    if (audience === "unknown") return { ok: false, error: "unauthorized_scope" };
+    // Never fall back to the owner's local stdio process for a shared audience.
+    if (audience !== "owner_dm" && !process.env.SECOND_BRAIN_MCP_URL?.trim())
+      return { ok: false, error: "Shared Second Brain HTTP endpoint is not configured." };
     return callSecondBrain(input, {
-      isGuestOrGroup: isNonOwnerAuth(ctx.session.auth),
+      isGuestOrGroup: audience !== "owner_dm",
       signal: ctx.abortSignal,
     });
   },

@@ -10,7 +10,6 @@ import { resolveDataDir } from "./lib/data-dir.ts";
 import {
   ensureScopeVault,
   includeStaticInstructionsForHilbertScope,
-  isNonOwnerAuth,
   isSkillAllowedForHilbertScope,
   isToolAllowedForHilbertScope,
   projectSkillForHilbertScope,
@@ -97,14 +96,14 @@ export function stepModelChoice(
 }
 
 export function resolveNonOwnerStepModel(
-  auth: Parameters<typeof isNonOwnerAuth>[0],
+  auth: Parameters<typeof resolveScopeFromAuth>[0],
   baseChoice: ReturnType<typeof stepModelChoice>,
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  if (!isNonOwnerAuth(auth))
-    return { choice: baseChoice, env: undefined, transport: transportOfProvider(baseChoice.provider) };
   const scope = resolveScopeFromAuth(auth, env);
-  if (scope.role === "owner") throw new Error("Invalid non-owner scope");
+  if (scope.deliveryAudience === "owner_dm")
+    return { choice: baseChoice, env: undefined, transport: transportOfProvider(baseChoice.provider) };
+  if (scope.deliveryAudience === "unknown") throw new Error("Invalid or unknown scope");
   ensureScopeVault(scope);
 
   const rawProvider = (env.HILBERT_GUEST_PROVIDER ?? "custom").trim().toLowerCase();
