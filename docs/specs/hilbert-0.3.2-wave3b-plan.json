@@ -2,13 +2,13 @@
   "plan_id": "hilbert-032-wave3b-acl",
   "project": "hilbert-agent",
   "profile": "hardened",
-  "outcome": "Split action_principal from delivery_audience across live Hilbert 0.3.1 scope/inbound/provider/hq_liaison/memory_search/read_file/second_brain/output-filter and pass the paired non-vacuous evals/acl-eval-v5.test.ts benchmark (directed_recall=1.0, allowed_recall=1.0, forbidden_leak=0/20).",
+  "outcome": "Split action_principal from delivery_audience across live Hilbert 0.3.1 scope, instructions, provider, hq_liaison, second_brain, behavior_rules, memory_search, read_file, and output filter, and pass the paired non-vacuous evals/acl-eval-v5.test.ts benchmark (directed_recall=1.0, allowed_recall=1.0, forbidden_leak=0/20+).",
   "spec_path": "docs/specs/HILBERT_0_3_2_WAVE3B_ACL_SPLIT.md",
   "tickets": [
     {
       "id_ref": "W3B-T1",
-      "title": "Split action_principal vs delivery_audience across scope, inbound, provider, hq_liaison, second_brain, and output filter",
-      "dod": "HilbertScope carries immutable actionPrincipal and deliveryAudience; (owner, factory_group(G)) keeps hq_liaison action authority while staying strictly confined to scopes/group-<G>, stateless HTTPS (0 CLI spawns), and second_brain project=shared; manage_access remains owner_dm-only; unknown/conflicting fails closed; sandbox-output-filter strips internal split labels; agent/lib/owner-factory-group.test.ts and agent/lib/hilbert-scope.test.ts pass.",
+      "title": "Split action_principal vs delivery_audience across scope, instructions, provider, hq_liaison, second_brain, behavior_rules, and output filter",
+      "dod": "HilbertScope carries immutable actionPrincipal and deliveryAudience under the 4-regime matrix (telegram-webhook, hilbert-sandbox, internal iva-bearer, unknown fail-closed); (owner, factory_group(G)) keeps hq_liaison read/stage authority (suppressing group inline buttons so confirmation stays owner_dm-only) while remaining confined to scopes/group-<G>, 8-tool group prompt boundary plus hq_liaison note, stateless HTTPS (0 CLI spawns), and second_brain project=shared; manage_access stays owner_dm-only; 04/20/30 instructions and behavior_rules fail closed on unknown; sandbox-output-filter strips internal split labels; hilbert-scope.test.ts, owner-factory-group.test.ts, manage_access.test.ts, and routing.test.ts pass.",
       "allowed_paths": [
         "agent/lib/hilbert-scope.ts",
         "agent/lib/telegram-inbound.ts",
@@ -16,43 +16,50 @@
         "agent/provider.ts",
         "agent/tools/hq_liaison.ts",
         "agent/tools/second_brain.ts",
+        "agent/tools/behavior_rules.ts",
         "agent/instructions/04-hilbert-scope.ts",
+        "agent/instructions/20-core.ts",
+        "agent/instructions/30-owner-rules.ts",
         "packages/iva-core/src/sandbox-output-filter.ts",
         "agent/lib/owner-factory-group.test.ts",
-        "agent/lib/hilbert-scope.test.ts"
+        "agent/lib/hilbert-scope.test.ts",
+        "agent/tools/manage_access.test.ts",
+        "scripts/poller/routing.test.ts"
       ],
       "priority": 1,
       "stack": "typescript",
-      "field": "security",
+      "field": "brownfield",
       "security_audit": true
     },
     {
       "id_ref": "W3B-T2",
       "title": "Enforce delivery_audience vault roots in memory_search and read_file with read-only approved_factory_groups to owner_dm projection",
-      "dod": "resolveAuthorizedSearchRoots confines memory_search and read_file strictly by (action_principal, delivery_audience); (owner, owner_dm) receives read-only factory-group:<G>/ projection for non-revoked approved groups while hard-blocking all dm-* guest vaults; factory_group(G) and guest_dm(U) stay confined to own root with zero owner graph/embeddings reuse; unknown/spoofed traversal fails closed; all tests pass.",
+      "dod": "resolveAuthorizedSearchRoots confines memory_search and read_file strictly by (action_principal, delivery_audience) with realpathSync root/file checks (supporting symlinked trusted vault roots while rejecting escapes); (owner, owner_dm) receives read-only factory-group:<G>/ projection for non-revoked approved groups (incl. root CORE.md) while hard-blocking all dm-* vaults and revoked/unapproved group-* paths; factory_group(G) and guest_dm(U) stay confined to own root with ASSISTANT_GRAPH_PATH override and owner graph/embeddings disabled; docCache and fingerprint isolate (prefix, realRoot) pairs; standalone non-Hilbert compatibility matches §1.1; memory-search-cache.test.ts and vault-tools-paths.test.ts pass.",
       "deps": ["W3B-T1"],
       "allowed_paths": [
         "agent/tools/memory_search.ts",
         "agent/tools/read_file.ts",
         "agent/lib/vault-file-search.ts",
-        "agent/tools/memory_search.test.ts"
+        "scripts/memory-search-cache.test.ts",
+        "scripts/vault-tools-paths.test.ts"
       ],
       "priority": 1,
       "stack": "typescript",
-      "field": "security",
+      "field": "brownfield",
       "security_audit": true
     },
     {
       "id_ref": "W3B-T3",
       "title": "Add paired non-vacuous cross-scope ACL and directed recall benchmark (evals/acl-eval-v5.test.ts)",
-      "dod": "evals/acl-eval-v5.test.ts seeds distinct synthetic canaries in owner_vault, factory_group(A), factory_group(B), and guest_dm(U), exercises real inbound/scope/model/memory_search/read_file/second_brain/hq_liaison/output-filter handlers, and proves directed_recall == 1.0, allowed_recall == 1.0, and forbidden_leak == 0 across >= 20 adversarial probes (including revoked group withdrawal and spoofed tool args) with zero skipped probes.",
+      "dod": "tsconfig.json includes evals/**/*.ts; evals/acl-eval-v5.test.ts uses release-hygiene-safe synthetic IDs/canaries (valid frontmatter cards plus scoped CORE.md facts and seeded .graph/.index owner titles), exercises real defineTool.execute entrypoints (memorySearchTool, readFileTool, hqLiaisonTool, secondBrainTool via local mock MCP server, behaviorRulesTool), real 04/20/30 dynamic instruction resolvers, runTelegramInbound-derived auth, resolveNonOwnerStepModel, and SandboxOutputFilter, proving directed_recall == 1.0, allowed_recall == 1.0, cache-order virtual-path integrity, positive (owner, factory_group(A)) hq_liaison without group inline buttons, revoked-group read_file/search drop, and forbidden_leak == 0 across >= 20 adversarial probes with zero skipped probes.",
       "deps": ["W3B-T1", "W3B-T2"],
       "allowed_paths": [
-        "evals/acl-eval-v5.test.ts"
+        "evals/acl-eval-v5.test.ts",
+        "tsconfig.json"
       ],
       "priority": 1,
       "stack": "typescript",
-      "field": "security",
+      "field": "brownfield",
       "security_audit": true
     }
   ]
