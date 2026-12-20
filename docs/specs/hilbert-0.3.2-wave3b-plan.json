@@ -1,0 +1,59 @@
+{
+  "plan_id": "hilbert-032-wave3b-acl",
+  "project": "hilbert-agent",
+  "profile": "hardened",
+  "outcome": "Split action_principal from delivery_audience across live Hilbert 0.3.1 scope/inbound/provider/hq_liaison/memory_search/read_file/second_brain/output-filter and pass the paired non-vacuous evals/acl-eval-v5.test.ts benchmark (directed_recall=1.0, allowed_recall=1.0, forbidden_leak=0/20).",
+  "spec_path": "docs/specs/HILBERT_0_3_2_WAVE3B_ACL_SPLIT.md",
+  "tickets": [
+    {
+      "id_ref": "W3B-T1",
+      "title": "Split action_principal vs delivery_audience across scope, inbound, provider, hq_liaison, second_brain, and output filter",
+      "dod": "HilbertScope carries immutable actionPrincipal and deliveryAudience; (owner, factory_group(G)) keeps hq_liaison action authority while staying strictly confined to scopes/group-<G>, stateless HTTPS (0 CLI spawns), and second_brain project=shared; manage_access remains owner_dm-only; unknown/conflicting fails closed; sandbox-output-filter strips internal split labels; agent/lib/owner-factory-group.test.ts and agent/lib/hilbert-scope.test.ts pass.",
+      "allowed_paths": [
+        "agent/lib/hilbert-scope.ts",
+        "agent/lib/telegram-inbound.ts",
+        "agent/agent.ts",
+        "agent/provider.ts",
+        "agent/tools/hq_liaison.ts",
+        "agent/tools/second_brain.ts",
+        "agent/instructions/04-hilbert-scope.ts",
+        "packages/iva-core/src/sandbox-output-filter.ts",
+        "agent/lib/owner-factory-group.test.ts",
+        "agent/lib/hilbert-scope.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "security",
+      "security_audit": true
+    },
+    {
+      "id_ref": "W3B-T2",
+      "title": "Enforce delivery_audience vault roots in memory_search and read_file with read-only approved_factory_groups to owner_dm projection",
+      "dod": "resolveAuthorizedSearchRoots confines memory_search and read_file strictly by (action_principal, delivery_audience); (owner, owner_dm) receives read-only factory-group:<G>/ projection for non-revoked approved groups while hard-blocking all dm-* guest vaults; factory_group(G) and guest_dm(U) stay confined to own root with zero owner graph/embeddings reuse; unknown/spoofed traversal fails closed; all tests pass.",
+      "deps": ["W3B-T1"],
+      "allowed_paths": [
+        "agent/tools/memory_search.ts",
+        "agent/tools/read_file.ts",
+        "agent/lib/vault-file-search.ts",
+        "agent/tools/memory_search.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "security",
+      "security_audit": true
+    },
+    {
+      "id_ref": "W3B-T3",
+      "title": "Add paired non-vacuous cross-scope ACL and directed recall benchmark (evals/acl-eval-v5.test.ts)",
+      "dod": "evals/acl-eval-v5.test.ts seeds distinct synthetic canaries in owner_vault, factory_group(A), factory_group(B), and guest_dm(U), exercises real inbound/scope/model/memory_search/read_file/second_brain/hq_liaison/output-filter handlers, and proves directed_recall == 1.0, allowed_recall == 1.0, and forbidden_leak == 0 across >= 20 adversarial probes (including revoked group withdrawal and spoofed tool args) with zero skipped probes.",
+      "deps": ["W3B-T1", "W3B-T2"],
+      "allowed_paths": [
+        "evals/acl-eval-v5.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "security",
+      "security_audit": true
+    }
+  ]
+}
