@@ -42,7 +42,7 @@ const {
   TELEGRAM_ACCEPTANCE_KIND_HEADER,
   TELEGRAM_ACCEPTANCE_ROUTE,
 } = await import("../lib/telegram-acceptance-wire.ts");
-const { getChatStatus, isChatStatusConfirmedFree } =
+const { getChatStatus, isChatStatusConfirmedFree, setChatStatus } =
   await import("../lib/run-status.ts");
 const { closeTelegramAcceptedTyping } =
   await import("../lib/telegram-draft.ts");
@@ -159,9 +159,9 @@ function harness(
     const events = channel.events!;
     await events["turn.started"]!({ turnId }, adapter, ctx);
     return {
-      answer: () =>
+      answer: (message = "Reply", finishReason?: "tool-calls") =>
         events["message.completed"]!(
-          { turnId, stepIndex: 0, message: "Reply" },
+          { turnId, stepIndex: 0, message, finishReason },
           adapter,
           ctx,
         ),
@@ -181,6 +181,47 @@ function harness(
   }
   return { calls, post, turns, start };
 }
+
+void test("long tool-call step strips directives and suppresses the progress message preview", async () => {
+  const h = harness({}, () =>
+    Response.json({ ok: true, result: { message_id: 11 } }),
+  );
+  await h.post({ text: "review sources" });
+  const turn = await h.start();
+  setChatStatus("42:", { turnAt: Date.now() - 65_000 });
+  await turn.answer(
+    "<!-- iva:silent -->\n<!-- iva:no-preview -->\n[Источник](https://example.org)",
+    "tool-calls",
+  );
+  await turn.finish("turn.completed");
+  const progress = h.calls.filter(({ url }) => url.endsWith("/sendMessage"));
+  assert.equal(progress.length, 1);
+  assert.deepEqual(progress[0].body.link_preview_options, {
+    is_disabled: true,
+  });
+  assert.equal(progress[0].body.disable_notification, true);
+  assert.doesNotMatch(String(progress[0].body.text), /iva:/u);
+});
+
+void test("channel completion strips both leading markers and sends one quiet HTML fold without previews", async () => {
+  const h = harness();
+  await h.post({ text: "digest" });
+  const turn = await h.start();
+  await turn.answer(
+    "<!-- iva:no-preview -->\n<!-- iva:silent -->\n<details><summary>Детали</summary>[A](https://example.org)</details>",
+  );
+  await turn.finish("turn.completed");
+  const sent = h.calls.filter(({ url }) =>
+    /\/send(?:Rich)?Message$/u.test(url),
+  );
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].url.endsWith("/sendMessage"));
+  assert.equal(sent[0].body.parse_mode, "HTML");
+  assert.equal(sent[0].body.disable_notification, true);
+  assert.deepEqual(sent[0].body.link_preview_options, { is_disabled: true });
+  assert.match(String(sent[0].body.text), /<blockquote expandable>/u);
+  assert.doesNotMatch(String(sent[0].body.text), /iva:/u);
+});
 
 void test("loopback: uncached media, outbound reply, 🔥 → ⚡ and same-chat thanks without a Core turn", async (t) => {
   const calls: Call[] = [];

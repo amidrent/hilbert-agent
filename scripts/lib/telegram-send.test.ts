@@ -352,6 +352,36 @@ void test("telegram-send fails an empty report without calling Telegram", async 
   assert.deepEqual(requests, []);
 });
 
+void test("multiple links suppress previews on both cron retries, never downgrade iva post", async () => {
+  const { sendTelegramHtml, sendTelegramRich } =
+    await import("./telegram-send.ts");
+  const calls: CapturedRequest[] = [];
+  const fetchImpl: typeof fetch = (url, init) => {
+    calls.push(captureRequest(url, init));
+    return Promise.resolve(
+      new Response(null, { status: calls.length === 1 ? 400 : 200 }),
+    );
+  };
+  const md =
+    "<details><summary>Детали</summary>[A](https://example.org/a) [B](https://example.org/b)</details>";
+  const reply = await sendTelegramHtml("local", "42", md, {
+    rich: true,
+    fetchImpl,
+  });
+  assert.ok(reply.ok && reply.fellBack);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.ok(call.url.endsWith("/sendMessage"));
+    assert.deepEqual(call.body.link_preview_options, { is_disabled: true });
+  }
+  assert.equal(calls[0].body.parse_mode, "HTML");
+  assert.ok(!("parse_mode" in calls[1].body));
+  assert.ok((await sendTelegramRich("local", "42", md, { fetchImpl })).ok);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].url.endsWith("/sendRichMessage"));
+  assert.deepEqual(calls[2].body.rich_message, { markdown: md });
+});
+
 void test("a rich post goes to sendRichMessage, gated, with silent and thread fields", async (t) => {
   const originalFetch = globalThis.fetch;
   const requests: CapturedRequest[] = [];

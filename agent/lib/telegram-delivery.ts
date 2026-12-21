@@ -1,15 +1,51 @@
-const SILENT_MARKER = /^<!-- iva:silent -->(?:\r?\n|$)/u;
+const DELIVERY_MARKER = /^<!-- iva:(silent|no-preview) -->(?:\r?\n|$)/u;
 const NONE_MARKER = /^<!-- iva:none -->(?:\r?\n|$)/u;
 
-/** Extract the delivery choice from a model reply before it reaches the Outbox. */
+/** Only leading complete lines are directives. Never combine <!-- iva:no-preview -->
+ * with <!-- iva:none -->: the latter is a standalone turn outcome, not a delivery option. */
 export function parseTelegramDelivery(message: string): {
   text: string;
   silent: boolean;
+  noPreview: boolean;
 } {
-  const marker = SILENT_MARKER.exec(message)?.[0];
-  return marker
-    ? { text: message.slice(marker.length), silent: true }
-    : { text: message, silent: false };
+  let text = message;
+  let silent = false;
+  let noPreview = false;
+  for (;;) {
+    const marker = DELIVERY_MARKER.exec(text);
+    if (!marker) return { text, silent, noPreview };
+    if (marker[1] === "silent") silent = true;
+    else noPreview = true;
+    text = text.slice(marker[0].length);
+  }
+}
+
+export function parseTelegramPreview(message: string): {
+  text: string;
+  noPreview: boolean;
+} {
+  const { text, noPreview } = parseTelegramDelivery(message);
+  return { text, noPreview };
+}
+
+/** Inspect the formatter's canonical anchors, not Markdown examples or raw URLs. */
+export function shouldDisableLinkPreview(
+  html: string,
+  explicitNoPreview = false,
+): boolean {
+  if (explicitNoPreview) return true;
+  let first: string | undefined;
+  for (const [, target] of html.matchAll(
+    /<a href="(https?:\/\/[^"<>\s]+)">/giu,
+  )) {
+    first ??= target;
+    if (target !== first) return true;
+  }
+  return false;
+}
+
+export function telegramPreviewOptions(disabled?: boolean) {
+  return disabled ? { link_preview_options: { is_disabled: true } } : {};
 }
 
 /**

@@ -26,7 +26,10 @@ import {
   type OutboxTransport,
 } from "../../agent/lib/outbox.ts";
 import { traceOutbox, type TraceScope } from "../../agent/lib/trace.ts";
-import { parseTelegramDelivery } from "../../agent/lib/telegram-delivery.ts";
+import {
+  parseTelegramDelivery,
+  telegramPreviewOptions,
+} from "../../agent/lib/telegram-delivery.ts";
 import { TELEGRAM_WIDGETS } from "../../agent/lib/telegram-widget.ts";
 import { telegramApiBaseUrl } from "../../agent/lib/telegram-reactions.ts";
 import { classifyDeliverStatus } from "./deliver-policy.ts";
@@ -277,11 +280,12 @@ function messageTransport(
             }),
         }
       : {}),
-    sendHtml: async (html) => {
+    sendHtml: async (html, opts) => {
       const ack = await sendPost("sendMessage", {
         chat_id: chat,
         text: html,
         parse_mode: "HTML",
+        ...telegramPreviewOptions(opts?.disablePreview),
         ...extra,
       });
       return ack.ok || ack.retryPlain ? ack : { ...ack, stop: true };
@@ -306,10 +310,11 @@ function messageTransport(
       : {}),
     // Повтор без разметки — последний шанс этого чанка. Не вышел и он: дальше по
     // отчёту идти не с чем, каким бы кодом Telegram ни ответил.
-    sendPlain: async (text) => {
+    sendPlain: async (text, opts) => {
       const ack = await sendPost("sendMessage", {
         chat_id: chat,
         text,
+        ...telegramPreviewOptions(opts?.disablePreview),
         ...extra,
       });
       return ack.ok ? ack : { ...ack, stop: true };
@@ -348,10 +353,10 @@ export async function sendTelegramHtml(
   error: string;
   messageIds?: readonly number[];
 }> {
-  const { text, silent } =
+  const { text, silent, noPreview } =
     typeof md === "string"
       ? parseTelegramDelivery(md)
-      : { text: md, silent: false };
+      : { text: md, silent: false, noPreview: false };
   const messageIds: number[] = [];
   const sendPost = poster(bot, retryTransient, {
     fetchImpl,
@@ -380,6 +385,7 @@ export async function sendTelegramHtml(
       () =>
         sendThroughOutbox(text as string, transport, {
           limit: caption ? 1024 : 4096,
+          disablePreview: noPreview,
         }),
     );
     // Пустой рендер шов сам вернул провалом (nothing delivered): ночной скрипт падает
@@ -433,8 +439,11 @@ export async function sendTelegramRich(
     apiBaseUrl,
     sleep,
   });
+  const delivery =
+    typeof markdown === "string" ? parseTelegramDelivery(markdown) : undefined;
+  const message = delivery?.text ?? markdown;
   const extra: TelegramRequest = {
-    ...(silent ? { disable_notification: true } : {}),
+    ...(silent || delivery?.silent ? { disable_notification: true } : {}),
     ...(threadId ? { message_thread_id: threadId } : {}),
   };
   // Отказ rich-пути, чтобы вернуть его вызывающему как ошибку отправки: шов
@@ -470,9 +479,12 @@ export async function sendTelegramRich(
   try {
     const { ok, fellBack, error } = await traceOutbox(
       { source: "cron", ...trace },
-      String(markdown),
+      String(message),
       () =>
-        sendThroughOutbox(markdown as string, transport, { alwaysRich: true }),
+        sendThroughOutbox(message as string, transport, {
+          alwaysRich: true,
+          disablePreview: delivery?.noPreview,
+        }),
     );
     // Пустой рендер шов сам вернул провалом (nothing delivered): iva post не отчитается
     // успехом за пост, который никуда не уехал.

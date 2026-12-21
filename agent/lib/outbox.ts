@@ -32,10 +32,16 @@
 import { scanOutbound } from "./security-gate.ts";
 import { traceOutboundGate } from "./trace.ts";
 import {
+  parseTelegramPreview,
+  shouldDisableLinkPreview,
+} from "./telegram-delivery.ts";
+import {
   hasRichButtons,
   htmlToPlain,
+  mdToTelegramHtml,
   needsRichMessage,
   shortenButtonsData,
+  stripRichButtons,
   withButtonTypes,
   toTelegramHtmlChunks,
 } from "./telegram-format.ts";
@@ -56,9 +62,16 @@ export type OutboxAck =
   | { ok: true }
   | { ok: false; error: string; retryPlain: boolean; stop?: boolean };
 
+type PreviewOptions = { disablePreview?: boolean };
+type DeliveryOptions = {
+  limit: number;
+  alwaysRich: boolean;
+  disablePreview: boolean;
+};
+
 export type OutboxTransport = {
-  sendHtml: (html: string) => Promise<OutboxAck>;
-  sendPlain: (text: string) => Promise<OutboxAck>;
+  sendHtml: (html: string, opts?: PreviewOptions) => Promise<OutboxAck>;
+  sendPlain: (text: string, opts?: PreviewOptions) => Promise<OutboxAck>;
   // Только там, где Bot API это умеет (sendRichMessage): таблицы, таск-листы,
   // <details>, блочные формулы. Без него шов сразу идёт HTML-путём.
   sendRich?: (markdown: string) => Promise<OutboxAck>;
@@ -140,11 +153,14 @@ async function sendRichFirst(
 async function deliverText(
   text: string,
   transport: OutboxTransport,
-  limit: number,
-  alwaysRich: boolean,
+  { limit, alwaysRich, disablePreview }: DeliveryOptions,
   result: OutboxResult,
 ): Promise<boolean> {
-  if (await sendRichFirst(text, transport, alwaysRich, result)) return false;
+  // sendRichMessage has no preview switch. Buttons and explicit rich posts need it anyway.
+  const bypassRich = !alwaysRich && disablePreview && !hasRichButtons(text);
+  if (!bypassRich && (await sendRichFirst(text, transport, alwaysRich, result)))
+    return false;
+  const opts = { disablePreview };
 
   // Первую ошибку запоминаем, ok=false — этого хватает вызывающим (cron выходит
   // ненулевым кодом, канал не засчитывает латентность).
@@ -157,7 +173,7 @@ async function deliverText(
   // ≤limit ПОСЛЕ конвертации. Пустые чанки не шлём: Telegram отвергает пустой текст.
   for (const html of toTelegramHtmlChunks(text, limit)) {
     if (!html) continue;
-    const sent = await transport.sendHtml(html);
+    const sent = await transport.sendHtml(html, opts);
     if (sent.ok) {
       result.delivered++;
       continue;
@@ -170,7 +186,7 @@ async function deliverText(
     // Один повтор тем же куском, но без тегов и parse_mode — по сущностям 400
     // тогда невозможен. htmlToPlain декодирует сущности, иначе &amp; уйдёт литералом.
     result.fellBack = true;
-    const plain = await transport.sendPlain(htmlToPlain(html));
+    const plain = await transport.sendPlain(htmlToPlain(html), opts);
     if (plain.ok) {
       result.delivered++;
       continue;
@@ -187,8 +203,7 @@ async function deliverText(
 async function deliverWidget(
   widget: Extract<ReplyPart, { kind: "widget" }>,
   transport: OutboxTransport,
-  limit: number,
-  alwaysRich: boolean,
+  options: DeliveryOptions,
   result: OutboxResult,
 ): Promise<boolean> {
   if (transport.sendWidget) {
@@ -210,7 +225,19 @@ async function deliverWidget(
     if (!result.error) result.error = `widget dropped: ${sent.error}`;
   }
   if (!widget.caption) return false;
-  return deliverText(widget.caption, transport, limit, alwaysRich, result);
+  return deliverText(widget.caption, transport, options, result);
+}
+
+// Count across prose parts *before* splitting; neither widget HTML nor code samples count.
+export function shouldDisableReplyPreview(
+  parts: ReplyPart[],
+  explicit: boolean,
+): boolean {
+  if (explicit) return true;
+  const rendered = parts.flatMap((part) =>
+    part.kind === "text" ? [mdToTelegramHtml(stripRichButtons(part.text))] : [],
+  );
+  return shouldDisableLinkPreview(rendered.join("\n"));
 }
 
 export async function sendThroughOutbox(
@@ -223,10 +250,21 @@ export async function sendThroughOutbox(
   {
     limit = 4096,
     alwaysRich = false,
-  }: { limit?: number; alwaysRich?: boolean } = {},
+    disablePreview = false,
+  }: Partial<DeliveryOptions> = {},
 ): Promise<OutboxResult> {
   // Гейт идёт по всему ответу, HTML виджетов включительно: секрет не уедет и в пузыре.
-  const text = redactNotice(message);
+  const { text, noPreview } = parseTelegramPreview(redactNotice(message));
+  const parts = splitWidgets(text);
+  const effectiveDisablePreview = shouldDisableReplyPreview(
+    parts,
+    Boolean(disablePreview) || noPreview,
+  );
+  const options = {
+    limit,
+    alwaysRich,
+    disablePreview: effectiveDisablePreview,
+  };
 
   const result: OutboxResult = {
     ok: true,
@@ -236,11 +274,11 @@ export async function sendThroughOutbox(
   };
 
   // Ответ без виджета — один текстовый кусок, ровно прежний путь.
-  for (const part of splitWidgets(text)) {
+  for (const part of parts) {
     const stop =
       part.kind === "widget"
-        ? await deliverWidget(part, transport, limit, alwaysRich, result)
-        : await deliverText(part.text, transport, limit, alwaysRich, result);
+        ? await deliverWidget(part, transport, options, result)
+        : await deliverText(part.text, transport, options, result);
     if (stop) break;
   }
   // Пустой результат — провал самого шва, а не «успех с нулём доставок»: рендер

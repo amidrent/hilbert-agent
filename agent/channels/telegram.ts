@@ -47,6 +47,7 @@ import {
   noticeSender,
   redactNotice,
   sendThroughOutbox,
+  shouldDisableReplyPreview,
   type NoticeSend,
   type OutboxAck,
   type OutboxTransport,
@@ -57,12 +58,13 @@ import { hasRichButtons } from "../lib/telegram-format.js";
 import {
   parseTelegramDelivery,
   parseTelegramQuiet,
+  telegramPreviewOptions,
 } from "../lib/telegram-delivery.js";
 import {
   TELEGRAM_RICH_REPLIES,
   type RichReplies,
 } from "../lib/telegram-rich-replies.js";
-import { TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
+import { splitWidgets, TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
 // Inbound-пайплайн — единственный вход внутрь: allowlist, решение о диспатче,
 // запись в Vault, медиа со зрением и транскрипцией, inbound-Gate и контекст хода.
 // Канал приносит ему эффекты и сам про разбор входящего ничего не знает.
@@ -166,7 +168,7 @@ export function outboxTransport(
   apiBaseUrl = telegramApiBaseUrl(),
 ): OutboxTransport {
   const transport: OutboxTransport = {
-    async sendHtml(html) {
+    async sendHtml(html, opts) {
       try {
         // eve's TelegramMessageBody type omits parse_mode, но рантайм
         // (normalizeTelegramMessageBody) спредит тело прямо в sendMessage —
@@ -174,6 +176,7 @@ export function outboxTransport(
         await tg.post({
           text: html,
           parse_mode: "HTML",
+          ...telegramPreviewOptions(opts?.disablePreview),
           ...(silent ? { disable_notification: true } : {}),
         } as TelegramMessageBody & { parse_mode: "HTML" });
         return { ok: true };
@@ -187,9 +190,17 @@ export function outboxTransport(
         return { ok: false, error: String(err), retryPlain: true };
       }
     },
-    async sendPlain(text) {
+    async sendPlain(text, opts) {
       try {
-        await tg.post(silent ? { text, disable_notification: true } : text);
+        await tg.post(
+          silent || opts?.disablePreview
+            ? {
+                text,
+                ...telegramPreviewOptions(opts?.disablePreview),
+                ...(silent ? { disable_notification: true } : {}),
+              }
+            : text,
+        );
         return { ok: true };
       } catch (e2) {
         console.error("[telegram] plain-фолбэк тоже упал:", e2);
@@ -263,6 +274,7 @@ const STATUS_RETIRE_TIMEOUT_MS = 3_000;
 export function statusTransport(
   tg: Pick<TelegramHandle, "chatId" | "messageThreadId" | "request">,
   timeoutMs = STATUS_REQUEST_TIMEOUT_MS,
+  disablePreview = false,
 ): StatusTransport {
   let deadline: number | undefined;
   const call = (
@@ -276,8 +288,10 @@ export function statusTransport(
       body,
     ) as Promise<StatusReply>;
   };
-  const markup = (mode: "html" | "plain") =>
-    mode === "html" ? { parse_mode: "HTML" } : {};
+  const markup = (mode: "html" | "plain") => ({
+    ...(mode === "html" ? { parse_mode: "HTML" } : {}),
+    ...telegramPreviewOptions(disablePreview),
+  });
   return {
     send: (text, mode) =>
       call(
@@ -905,10 +919,13 @@ export function createTelegramChannel(
                   tg.messageThreadId === undefined &&
                   !quietEligible,
               );
-              const { text } = parseTelegramDelivery(data.message ?? "");
-              // Redact the complete text before the draft renderer cuts its tail.
-              const progress = draftText(redactNotice(text), true);
-              stream?.completeStep(data.stepIndex, data.message ?? "");
+              const { text, noPreview } = parseTelegramDelivery(
+                data.message ?? "",
+              );
+              // Redact and inspect the complete text before the draft renderer cuts its tail.
+              const gated = redactNotice(text);
+              const progress = draftText(gated, true);
+              stream?.completeStep(data.stepIndex, text);
               if (stream && progress && !quietEligible)
                 await traceStatus(
                   {
@@ -921,7 +938,14 @@ export function createTelegramChannel(
                     stream.status(
                       data.stepIndex,
                       progress,
-                      statusTransport(tg),
+                      statusTransport(
+                        tg,
+                        STATUS_REQUEST_TIMEOUT_MS,
+                        shouldDisableReplyPreview(
+                          splitWidgets(gated),
+                          noPreview,
+                        ),
+                      ),
                     ),
                 );
               return;
@@ -931,9 +955,11 @@ export function createTelegramChannel(
             if (quietEligible && parseTelegramQuiet(data.message).quiet) {
               return;
             }
-            const { text: message, silent } = parseTelegramDelivery(
-              data.message,
-            );
+            const {
+              text: message,
+              silent,
+              noPreview,
+            } = parseTelegramDelivery(data.message);
             const recordDelivery = (delivered: boolean) =>
               emitTelegramTurnLatency({
                 chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),
@@ -960,6 +986,7 @@ export function createTelegramChannel(
                     bot?.token,
                     apiBaseUrl,
                   ),
+                  { disablePreview: noPreview },
                 ),
             );
             if (!result.ok) return;
