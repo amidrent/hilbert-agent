@@ -152,6 +152,40 @@ void test("a held flock prevents publication", (t) => {
   assert.deepEqual(readdirSync(backup), [".backup.lock"]);
 });
 
+for (const { code, persistent, calls } of [
+  { code: 1, persistent: false, calls: ["-czf", "sleep 1", "-czf", "-tzf"] },
+  { code: 1, persistent: true, calls: ["-czf", "sleep 1", "-czf", "sleep 1", "-czf"] },
+  { code: 2, persistent: true, calls: ["-czf"] },
+]) {
+  void test(`${persistent ? "persistent" : "transient"} tar creation error ${code}`, (t) => {
+    const { home, backup, env } = fixture(t);
+    const tar = join(home, "tar"), sleep = join(home, "sleep"), realTar = join(home, "real-tar");
+    writeFileSync(tar, `#!/bin/sh
+echo "$1" >> "$HOME/calls"
+if [ "$1" = -czf ] && { [ "$PERSISTENT" = true ] || [ ! -e "$HOME/failed" ]; }; then
+  touch "$HOME/failed"
+  printf partial
+  exit ${code}
+fi
+exec "$HOME/real-tar" "$@"
+`, { mode: 0o700 });
+    writeFileSync(sleep, '#!/bin/sh\necho "sleep $1" >> "$HOME/calls"\n', { mode: 0o700 });
+    const run = () => execFileSync("bwrap", ["--unshare-net", "--ro-bind", "/", "/", "--bind", home, home,
+      "--ro-bind", "/usr/bin/tar", realTar, "--ro-bind", tar, "/usr/bin/tar", "--ro-bind", sleep, "/usr/bin/sleep",
+      "--", script], { env: { ...env, PERSISTENT: String(persistent) }, stdio: "pipe", timeout: 5000 });
+    if (persistent) {
+      assert.throws(run, { status: code });
+      assert.deepEqual(readdirSync(backup), [".backup.lock"]);
+    } else {
+      run();
+      const [archive] = archives(backup);
+      assert.deepEqual(readdirSync(backup).sort(), [".backup.lock", archive, `${archive}.sha256`]);
+      execFileSync("sha256sum", ["-c", `${archive}.sha256`], { cwd: backup });
+    }
+    assert.deepEqual(readFileSync(join(home, "calls"), "utf8").trim().split("\n"), calls);
+  });
+}
+
 void test("empty tar listing or checksum failure cleans up temporary files and never prunes", (t) => {
   const { home, backup, env } = fixture(t);
   mkdirSync(backup, { mode: 0o700 });
