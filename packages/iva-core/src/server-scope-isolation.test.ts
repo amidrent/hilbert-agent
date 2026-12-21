@@ -85,7 +85,7 @@ async function fixture(
     HILBERT_SANDBOX_SCOPED_AUTH: "1",
     HILBERT_SANDBOX_DISABLE_HOST_TOOLS: "1",
     HILBERT_GUEST_PROVIDER: "custom",
-    HILBERT_GUEST_MODEL: "gemini-4-hydrogen",
+    HILBERT_GUEST_MODEL: "gemini-helium",
     HILBERT_GUEST_BASE_URL: "https://guest.invalid/v1",
     HILBERT_GUEST_API_KEY: "test-guest",
     GEMINI_API_KEY: "",
@@ -731,7 +731,7 @@ function geminiStream(delta: object, finish: string) {
 }
 
 for (const [role, finish] of [["guest_dm", "stop"], ["group", "stop"], ["guest_dm", "tool_calls"]] as const) {
-  void test(`${role}: Hydrogen ${finish} after behavior_rules continues once with the original Google signature`, async (t) => {
+  void test(`${role}: Helium ${finish} after behavior_rules continues once with the original Google signature`, async (t) => {
     const calls: WireMessage[][] = [];
     const signature = "fixture-signature";
     const request = {
@@ -775,7 +775,7 @@ for (const [role, finish] of [["guest_dm", "stop"], ["group", "stop"], ["guest_d
   });
 }
 
-void test("guest Hydrogen stop on ask_question parks for input instead of sending an unpaired tool call", async (t) => {
+void test("guest Helium stop on ask_question parks for input instead of sending an unpaired tool call", async (t) => {
   let requests = 0;
   const { guest, srv } = await fixture(t, [], () => {
     requests++;
@@ -881,7 +881,7 @@ for (const role of ["guest_dm", "group"]) {
       assert.ok(rows.some((r) => r.name === "step.completed" && r.turn === response.turnId));
       for (const row of rows.filter((r) => ["step.started", "step.completed", "model.invoked"].includes(r.name))) {
         assert.equal(row.data.provider, "custom");
-        assert.equal(row.data.model, "gemini-4-hydrogen");
+        assert.equal(row.data.model, "gemini-helium");
         assert.equal(row.data.transport, "openai-compatible");
       }
       assert.deepEqual(rows.find((r) => r.name === "turn.completed")?.data.cliSpawnTelemetry, before);
@@ -889,7 +889,7 @@ for (const role of ["guest_dm", "group"]) {
       assert.deepEqual(await telemetry(), before);
       const usage = readFileSync(join(env.ASSISTANT_DATA_DIR, "usage.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
       assert.ok(usage.some((row) => row.source === "compaction"));
-      assert.ok(usage.every((row) => row.provider === "custom" && row.model === "gemini-4-hydrogen"));
+      assert.ok(usage.every((row) => row.provider === "custom" && row.model === "gemini-helium"));
       env.HILBERT_GUEST_API_KEY = "";
       rec.messages = Array.from({length: 5}, () => ({role: "user", content: "x".repeat(1024)}));
       assert.equal((await client.attach(sessionId).compact()).status, "failed");

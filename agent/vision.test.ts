@@ -23,7 +23,7 @@ function visionFixture(t: test.TestContext) {
     ...old, ASSISTANT_DATA_DIR: data, ASSISTANT_VAULT_DIR: join(data, "owner"),
     HILBERT_ENABLED: "1", OWNER_USER_ID: "1", TELEGRAM_ALLOWED_USER_IDS: "1,8", TELEGRAM_ALLOWED_GROUP_IDS: "-8",
     HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_BASE_URL: "https://guest.invalid/v1",
-    HILBERT_GUEST_API_KEY: "vision-key", HILBERT_GUEST_MODEL: "gemini-4-hydrogen", GEMINI_API_KEY: "owner-key",
+    HILBERT_GUEST_API_KEY: "vision-key", HILBERT_GUEST_MODEL: "gemini-helium", GEMINI_API_KEY: "owner-key",
   };
   const before = getCliSpawnTelemetry();
   t.after(() => {
@@ -37,7 +37,7 @@ function visionFixture(t: test.TestContext) {
     assert.equal(new Headers(init.headers).get("authorization"), "Bearer vision-key");
     assert.ok(typeof init.body === "string");
     const body = JSON.parse(init.body) as { model: string; messages: { content: { type: string }[] }[] };
-    assert.equal(body.model, "gemini-4-hydrogen");
+    assert.equal(body.model, "gemini-helium");
     assert.equal(body.messages[0].content[1].type, "image_url");
     return Promise.resolve(Response.json({
       choices: [{ index: 0, message: { role: "assistant", content: "a bird" }, finish_reason: "stop" }],
@@ -57,7 +57,7 @@ for (const role of ["guest_dm", "group"] as const) {
     const describe = () => describeImage(new Uint8Array([1, 2, 3]).buffer, "image/jpeg", undefined, scope);
     assert.equal(await describe(), "a bird");
     const row = JSON.parse(readFileSync(traceFilePath(traceDay(), data), "utf8")) as { data: unknown; source: string };
-    assert.deepEqual(row.data, { provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible" });
+    assert.deepEqual(row.data, { provider: "custom", model: "gemini-helium", transport: "openai-compatible" });
     assert.equal(row.source, "vision");
     delete process.env.HILBERT_GUEST_API_KEY;
     await assert.rejects(describe(), /guest API key/u);

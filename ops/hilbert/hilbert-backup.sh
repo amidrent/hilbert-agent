@@ -47,10 +47,19 @@ for path in "$tmp" "$sum_tmp" "$archive" "$archive.sha256"; do
 done
 trap 'rm -f -- "$tmp" "$sum_tmp"; if [[ ! -e $archive ]]; then rm -f -- "$archive.sha256"; fi' EXIT
 set -o noclobber
-tar -czf - -C "$state" --exclude='*.env' --exclude='*.env.*' \
-  --exclude='data/codex-auth.json*' \
-  --exclude='*.token' --exclude='*.session' --exclude='*.session-*' \
-  --exclude='*.key' --exclude='*.pem' -- data vault > "$tmp"
+# GNU tar exits 1 if live files change. Redirection failures must remain fatal.
+for attempt in 1 2 3; do
+  {
+    tar -czf - -C "$state" --exclude='*.env' --exclude='*.env.*' \
+      --exclude='data/codex-auth.json*' \
+      --exclude='*.token' --exclude='*.session' --exclude='*.session-*' \
+      --exclude='*.key' --exclude='*.pem' -- data vault && break
+    status=$?
+  } > "$tmp"
+  (( status == 1 && attempt < 3 )) || exit "$status"
+  rm -f -- "$tmp"
+  sleep 1
+done
 # Consume the entire listing so a late gzip/tar error also aborts publication.
 tar -tzf "$tmp" | awk '$0 == "data/" {d=1} $0 == "vault/" {v=1} END {exit !(d && v)}' ||
   fail 'archive verification failed'

@@ -64,7 +64,7 @@ if [[ $provider == opencode ]]; then model=${model#opencode-go/}; fi
 [[ $model =~ ^[a-zA-Z0-9._:/-]+$ ]] || fail "missing or invalid $key"
 
 for assignment in ANTIGRAVITY_PERMISSIONS=autonomous ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS=1 \
-  HILBERT_GUEST_PROVIDER=custom HILBERT_GUEST_MODEL=gemini-4-hydrogen SEARCH_PROVIDER=gemini \
+  HILBERT_GUEST_PROVIDER=custom HILBERT_GUEST_MODEL=gemini-helium SEARCH_PROVIDER=gemini \
   LOCAL_ASR_URL=http://127.0.0.1:44130 LOCAL_ASR_MODEL=gigaam LOCAL_ASR_LANGUAGE=ru \
   TRANSCRIBE_TIMEOUT_MS=180000 SECOND_BRAIN_MCP_URL=http://127.0.0.1:18743/mcp \
   HQ_RELAY_URL=http://127.0.0.1:18742; do
