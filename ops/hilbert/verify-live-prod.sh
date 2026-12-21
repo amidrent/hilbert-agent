@@ -338,7 +338,7 @@ async function main() {
   const final = runningUnits();
   for (const name of units) check(state[name].MainPID === final[name].MainPID, `${name}: PID changed`);
   check(corePid === checkListener(final[coreUnit], 8723) && sandboxPid === checkListener(final[sandboxUnit], 8725), 'Core listener changed');
-  console.log('PASS: sandbox guest custom/gemini-4-hydrogen/openai-compatible, 0 CLI spawns, owner secret refused');
+  console.log('PASS: sandbox guest custom/gemini-helium/openai-compatible, 0 CLI spawns, owner secret refused');
 }
 
 if (import.meta.main) {

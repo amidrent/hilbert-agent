@@ -72,7 +72,7 @@ exec /usr/bin/bwrap --clearenv --unshare-pid --unshare-ipc --die-with-parent --n
   --setenv MODEL_PROVIDER antigravity --setenv ANTIGRAVITY_MODEL gemini-4-neon \
   --setenv ANTIGRAVITY_COMMAND /opt/hilbert-sandbox-bin/agy --setenv ANTIGRAVITY_PERMISSIONS autonomous \
   --setenv ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS 1 \
-  --setenv HILBERT_GUEST_PROVIDER custom --setenv HILBERT_GUEST_MODEL gemini-4-hydrogen \
+  --setenv HILBERT_GUEST_PROVIDER custom --setenv HILBERT_GUEST_MODEL gemini-helium \
   --setenv SECOND_BRAIN_MCP_URL http://127.0.0.1:18743/mcp \
   --setenv SECOND_BRAIN_MCP_TOKEN_FILE "$creds/sb-mcp.token" \
   --setenv SEARCH_PROVIDER gemini --args 3 \

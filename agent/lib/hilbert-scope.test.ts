@@ -139,7 +139,7 @@ void test("step.started replaces even a colleague CLI model with scoped authenti
     const { choice, env: scoped, transport } = route();
     assert.equal(choice.provider, "custom");
     assert.equal(choice.sessionId, "s");
-    assert.equal(choice.model, "gemini-4-hydrogen");
+    assert.equal(choice.model, "gemini-helium");
     assert.equal(await choice.seesImages(), true);
     assert.equal(transport, "openai-compatible");
     assert.equal(scoped?.ASSISTANT_VAULT_DIR, join(env.ASSISTANT_DATA_DIR!, "scopes", folder));
@@ -168,7 +168,7 @@ void test("step.started replaces even a colleague CLI model with scoped authenti
 void test("real step resolver overrides a configured Claude colleague for both non-owner roles", async (t) => {
   const { env, cleanup } = makeTempEnv();
   const previous = process.env;
-  process.env = { ...env, HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_API_KEY: "fixture", HILBERT_GUEST_MODEL: "gemini-4-hydrogen" };
+  process.env = { ...env, HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_API_KEY: "fixture", HILBERT_GUEST_MODEL: "gemini-helium" };
   t.after(() => { process.env = previous; cleanup(); });
   mkdirSync(env.ASSISTANT_DATA_DIR!, { recursive: true });
   writeFileSync(join(env.ASSISTANT_DATA_DIR!, "settings.json"), JSON.stringify({ colleagues: { enabled: true, items: {
@@ -181,7 +181,7 @@ void test("real step resolver overrides a configured Claude colleague for both n
     const ctx = { session: { id: "s", auth: makeAuth(scope, "123456") } };
     assert.equal(stepModelChoice(ctx).provider, "claude");
     const { model } = dynamic.events["step.started"]({ data: { turnId: "t", stepIndex: 1 } }, ctx);
-    assert.equal(model.modelId, "gemini-4-hydrogen");
+    assert.equal(model.modelId, "gemini-helium");
     assert.match(model.provider, /^iva-custom/u);
   }
 });

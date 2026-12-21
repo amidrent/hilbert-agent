@@ -64,7 +64,7 @@ const ROOT = resolve(import.meta.dirname, "../..");
 const HOST = "127.0.0.1";
 const OWNER = 900001;
 const GUEST_USER_ID = 900002;
-const GUEST_MODEL = "gemini-4-hydrogen";
+const GUEST_MODEL = "gemini-helium";
 const EXPECTED_GUEST_TOOLS = new Set([
   "behavior_rules", "second_brain", "web_search", "web_fetch", "send_gif", "load_skill", "todo", "ask_question",
 ]);

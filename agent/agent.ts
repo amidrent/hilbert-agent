@@ -123,7 +123,7 @@ export function resolveNonOwnerStepModelForScope(
     throw new Error("Invalid HILBERT_GUEST_PROVIDER");
   const provider = rawProvider as ModelProviderName;
   const model = (env.HILBERT_GUEST_MODEL ?? (provider === "custom"
-    ? "gemini-4-hydrogen" : MODEL_PROVIDERS[provider].defaultModel)).trim();
+    ? "gemini-helium" : MODEL_PROVIDERS[provider].defaultModel)).trim();
   if (!model) throw new Error("Missing HILBERT_GUEST_MODEL");
   const scopedEnv = {
     ...env,

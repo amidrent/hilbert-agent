@@ -207,7 +207,7 @@ function turnFixture(t: TestContext, role: Role, route: Route = neon) {
   const counters = { instrumented: true, agySpawns: 10, claudeSpawns: 3 };
   const after = { ...counters, agySpawns: agy ? 11 : 10, claudeSpawns: claudeCli ? 4 : 3 };
   const data = guest
-    ? { provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible" }
+    ? { provider: "custom", model: "gemini-helium", transport: "openai-compatible" }
     : { ...route };
   const step: Row = { session, turn, name: "step.completed", data };
   const terminal: Row = { session, turn, name: "turn.completed", data: { cliSpawnTelemetry: { ...after } } };

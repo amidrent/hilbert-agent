@@ -58,7 +58,7 @@ async function prodEnv(t: TestContext) {
   const entries = {
     MODEL_PROVIDER: "antigravity", ANTIGRAVITY_MODEL: "gemini-4-neon",
     ANTIGRAVITY_PERMISSIONS: "autonomous", ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1",
-    HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_MODEL: "gemini-4-hydrogen",
+    HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_MODEL: "gemini-helium",
     SEARCH_PROVIDER: "gemini", LOCAL_ASR_URL: "http://127.0.0.1:44130",
     LOCAL_ASR_MODEL: "gigaam", LOCAL_ASR_LANGUAGE: "ru", TRANSCRIBE_TIMEOUT_MS: "180000",
     SECOND_BRAIN_MCP_URL: "http://127.0.0.1:18743/mcp", SECOND_BRAIN_MCP_TOKEN_FILE: token,
@@ -253,7 +253,7 @@ void test("actual Sandbox launch keeps RO credentials private and sees atomic ag
     assert.equal(env.ANTIGRAVITY_PERMISSIONS, 'autonomous');
     assert.equal(env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS, '1');
     assert.equal(env.HILBERT_GUEST_PROVIDER, 'custom');
-    assert.equal(env.HILBERT_GUEST_MODEL, 'gemini-4-hydrogen');
+    assert.equal(env.HILBERT_GUEST_MODEL, 'gemini-helium');
     assert.equal(env.GEMINI_API_KEY, 'test');
     assert.equal(env.HQ_RELAY_TOKEN, undefined);
     assert.equal(fs.existsSync('${relay}/hq-relay.token'), false);

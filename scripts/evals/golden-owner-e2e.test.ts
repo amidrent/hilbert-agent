@@ -194,7 +194,7 @@ void test("G5 wire audit requires the eight serialized guest tools and the confi
     `--import=data:text/javascript;base64,${Buffer.from(native).toString("base64")}`,
     AUDIT_ARG, "--input-type=module", "-e", `
       const tools = ${JSON.stringify([...GUEST_DM_ALLOWED_TOOLS])}.map(name => ({function: {name}}));
-      const call = (names, model = 'gemini-4-hydrogen') => fetch(
+      const call = (names, model = 'gemini-helium') => fetch(
         'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
         {method: 'POST', body: JSON.stringify({stream: true, model, tools: names})}
       ).catch(() => {});
@@ -226,7 +226,7 @@ void test("trace windows exclude stale evidence but include unbound events acros
 void test("G5 requires matching transport and independent CLI evidence, not a plausible reply", () => {
   const counters = { instrumented: true, agySpawns: 7, claudeSpawns: 1 };
   const step = { session: "s", turn: "t", name: "step.completed", data: {
-    provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible",
+    provider: "custom", model: "gemini-helium", transport: "openai-compatible",
   } };
   const terminal = { ...step, name: "turn.completed", data: { cliSpawnTelemetry: counters } };
   const turns = [{ sessionId: "s", turnId: "t" }];
