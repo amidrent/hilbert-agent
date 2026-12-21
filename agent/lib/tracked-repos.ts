@@ -253,7 +253,8 @@ async function requestGithub(
         rateLimit(res, opts.now ?? Date.now()) ?? failure("github_http_error")
       );
     }
-    return await readBody(res, search ? 1024 * 1024 : 512 * 1024, signal);
+    // Real starter feeds such as pydantic/pydantic-ai exceed 1.2 MiB of Atom release notes.
+    return await readBody(res, search ? 1024 * 1024 : 2 * 1024 * 1024, signal);
   } catch {
     return failure(
       opts.signal?.aborted

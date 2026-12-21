@@ -556,11 +556,11 @@ void test("Atom: unwrap CDATA, decode then strip, validate each link and fail cl
   }
 });
 
-void test("Atom: no redirects or authorization and the 512 KiB cap cancels a still-open stream", async () => {
+void test("Atom: no redirects or authorization and the 2 MiB cap cancels a still-open stream", async () => {
   let cancelled = false;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(Buffer.alloc(512 * 1024, 32));
+      controller.enqueue(Buffer.alloc(2 * 1024 * 1024, 32));
       controller.enqueue(Buffer.from("x"));
     },
     cancel() {

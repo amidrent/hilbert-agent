@@ -258,7 +258,7 @@ void test("reject DTDs, malformed XML and links outside the HTTPS github.com bou
 
 void test("both readers reject over-limit streams early and cancel without waiting for EOF", async () => {
   for (const search of [false, true]) {
-    const cap = (search ? 1024 : 512) * 1024;
+    const cap = (search ? 1024 : 2048) * 1024;
     const text = search ? '{"items":[]}' : "<feed/>";
     const exact = text.padEnd(cap);
     for (const oversize of [true, false]) {
