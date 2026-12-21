@@ -1,0 +1,60 @@
+{
+  "plan_id": "hilbert-034-rich-digests",
+  "project": "hilbert-agent",
+  "profile": "hardened",
+  "outcome": "Deliver Swiss-editorial PNG digest cards via offline headless Chromium, disable Telegram link previews for digests/multi-link HTML replies, add owner-only tracked_repos (GitHub Releases Atom + weekly starred AI/agent repos), remove HQ/factory from personal digests, and split digests into 3 cadences.",
+  "spec_path": "docs/specs/HILBERT_0_3_4_RICH_DIGESTS.md",
+  "tickets": [
+    {
+      "id_ref": "DIG-T1",
+      "title": "Add link_preview suppression and offline Swiss HTML-to-PNG digest_card tool",
+      "dod": "parseTelegramPreview + shouldDisableLinkPreview suppress link_preview_options on <!-- iva:no-preview --> or >=2 HTML href links while preserving single-link previews; agent/lib/digest-card.ts renders XSS-escaped offline Swiss editorial HTML to PNG via local chrome-headless-shell into vault/attachments/digests/ (0600, PNG magic check, temp cleanup); owner-only agent/tools/digest_card.ts denies non-owner_dm with unauthorized_scope; all tests pass.",
+      "allowed_paths": [
+        "agent/lib/telegram-delivery.ts",
+        "agent/lib/telegram-delivery.test.ts",
+        "agent/lib/outbox.ts",
+        "agent/lib/outbox.test.ts",
+        "agent/channels/telegram.ts",
+        "agent/channels/telegram.test.ts",
+        "agent/lib/digest-card.ts",
+        "agent/lib/digest-card.test.ts",
+        "agent/tools/digest_card.ts",
+        "agent/tools/digest_card.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "brownfield",
+      "security_audit": true
+    },
+    {
+      "id_ref": "DIG-T2",
+      "title": "Add owner-only tracked_repos registry with GitHub Releases Atom and weekly stars radar",
+      "dod": "data/tracked-repos.json (0600, locked atomic writes, strict owner/repo validation, 10 starter repos seeded on ENOENT only); fetchRepoReleases parses releases.atom safely (DATA_ONLY, bounded concurrency, timeout 8s, 512KB cap); fetchWeeklyStarredRepos hits public GitHub Search API with graceful 403/429 handling; owner-only agent/tools/tracked_repos.ts denies non-owner_dm with unauthorized_scope; all tests pass.",
+      "deps": [],
+      "allowed_paths": [
+        "agent/lib/tracked-repos.ts",
+        "agent/lib/tracked-repos.test.ts",
+        "agent/tools/tracked_repos.ts",
+        "agent/tools/tracked_repos.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "brownfield",
+      "security_audit": true
+    },
+    {
+      "id_ref": "DIG-T3",
+      "title": "Add digest templates documentation and end-to-end digest-style eval suite",
+      "dod": "docs/specs/digest-templates.md defines the 3 cadence prompts (r-morning-digest, r-framework-releases, r-weekly-radar) and hilbert-rules.md (zero HQ/factory, no-preview, expandable details); evals/digest-style.test.ts verifies preview suppression, Cyrillic Swiss HTML/PNG render via local chrome-headless-shell, XSS escaping, tracked_repos CRUD/Atom/stars/rate-limit, and non-owner ACL deny on both new tools with zero skipped tests.",
+      "deps": ["DIG-T1", "DIG-T2"],
+      "allowed_paths": [
+        "docs/specs/digest-templates.md",
+        "evals/digest-style.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "brownfield",
+      "security_audit": true
+    }
+  ]
+}
