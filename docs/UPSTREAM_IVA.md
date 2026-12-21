@@ -2,7 +2,7 @@
 
 # Upstream Iva guide (`smixs/iva-agent` `v0.5.17`)
 
-> This document preserves the upstream [smixs/iva-agent](https://github.com/smixs/iva-agent) guide, installer, updater, and release notes for reference. It describes upstream Iva, **not** a Hilbert deployment. For Hilbert's architecture, isolation boundaries, and verification, see [README.md](../README.md).
+> This document preserves the upstream [smixs/iva-agent](https://github.com/smixs/iva-agent) guide, installer, updater, and release notes for historical reference. It describes upstream Iva (including its former vendored `eve/` tree, which Hilbert replaced with [`packages/iva-core/`](../packages/iva-core/)), **not** a Hilbert deployment. For Hilbert's architecture, isolation boundaries, and verification, see [README.md](../README.md).
 
 <div align="center">
 
