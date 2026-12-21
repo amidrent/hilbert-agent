@@ -15,7 +15,6 @@
 
 [![Release](https://img.shields.io/github/v/release/smixs/iva-agent?color=brightgreen)](https://github.com/smixs/iva-agent/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](../LICENSE)
-[![built on eve](https://img.shields.io/badge/built%20on-eve-000000?logo=vercel&logoColor=white)](https://eve.dev/docs/introduction)
 [![Node 24](https://img.shields.io/badge/node->=24-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Last release](https://img.shields.io/github/release-date/smixs/iva-agent?label=last%20release&color=informational)](https://github.com/smixs/iva-agent/releases)
 
@@ -195,9 +194,9 @@ Default model is deepseek-v4-pro, 131k context. On Go it runs about $14–15/mo 
 
 Документация на русском → [docs/ru/](./ru/)
 
-## eve sources
+## eve sources (upstream historical)
 
-Iva carries eve 0.51.1 sources from vercel/eve in `eve/`, with our changes under Apache-2.0 and the original NOTICE. Maintainers build the package once; installations fetch the pinned archive. See [building and publishing eve](./eve.md).
+Upstream [smixs/iva-agent](https://github.com/smixs/iva-agent) `v0.5.17` carried vendored `eve 0.51.1` sources under `eve/` (Apache-2.0). In this Hilbert fork, that vendored `eve/` directory and its `NOTICE` file are **not** present; the runtime is replaced by [`packages/iva-core/`](../packages/iva-core/) (`1.0.0-iva.core`). See [historical eve notes](./eve.md) only for upstream context.
 
 ## What's New
 
@@ -278,9 +277,9 @@ Iva carries eve 0.51.1 sources from vercel/eve in `eve/`, with our changes under
 
 Full history — [CHANGELOG.md](../CHANGELOG.md).
 
-## Built on
+## Built on (upstream Iva)
 
-[eve](https://eve.dev/docs/introduction) 0.51.1-iva.7, Vercel's agent framework, runs the agent; Node 24's built-in SQLite runs the search index — no separate database. Iva grew out of [agent-second-brain](https://github.com/smixs/agent-second-brain) and [autograph](https://github.com/smixs/autograph) — that story is in [docs/memory.md](./memory.md).
+Upstream Iva ran on [eve](https://eve.dev/docs/introduction) `0.51.1-iva.7`, Vercel's agent framework (replaced in Hilbert by [`packages/iva-core/`](../packages/iva-core/)); Node 24's built-in SQLite runs the search index — no separate database. Iva grew out of [agent-second-brain](https://github.com/smixs/agent-second-brain) and [autograph](https://github.com/smixs/autograph) — that story is in [docs/memory.md](./memory.md).
 
 ## Thanks
 
