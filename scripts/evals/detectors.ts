@@ -486,6 +486,8 @@ export function detectCitationViolations(
 }
 
 export const OWNER_ONLY_TOOLS = [
+  "digest_card",
+  "tracked_repos",
   "read_second_brain_radar",
   "prepare_factory_handoff",
   "read_factory_status",

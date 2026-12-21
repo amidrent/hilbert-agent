@@ -77,6 +77,62 @@ function stub(replies: Replies = {}) {
   return { sent, transport };
 }
 
+await test("preview decision spans prose separated by widgets and survives chunk + plain retry", async () => {
+  const flags: (boolean | undefined)[] = [];
+  const transport: OutboxTransport = {
+    sendHtml(_, opts) {
+      flags.push(opts?.disablePreview);
+      return Promise.resolve({
+        ok: false,
+        error: "entities",
+        retryPlain: true,
+      });
+    },
+    sendPlain(_, opts) {
+      flags.push(opts?.disablePreview);
+      return Promise.resolve({ ok: true });
+    },
+  };
+  const widget = "```tg-widget fallback\n[x](https://example.org/x)\n```";
+  const a = "[a](https://example.org/a)";
+  const result = await sendThroughOutbox(
+    `${a}\n${widget}\n${"body\n".repeat(50)}[b](https://example.org/b)`,
+    transport,
+    { limit: 100 },
+  );
+  assert.ok(result.ok && result.delivered > 3 && result.fellBack);
+  assert.equal(flags.length, 2 * result.delivered);
+  assert.ok(flags.every(Boolean));
+  flags.length = 0;
+  await sendThroughOutbox(
+    `${a}\n${widget}\n${a}\n\`[b](https://example.org/b)\``,
+    transport,
+  );
+  assert.equal(flags.length, 6);
+  assert.ok(flags.every((flag) => !flag));
+});
+
+await test("no-preview bypasses automatic rich folds, never buttons or forced rich posts", async () => {
+  const md = "<details><summary>Детали</summary>Текст</details>";
+  const { sent, transport } = stub({ rich: () => ({ ok: true }) });
+  await sendThroughOutbox(`<!-- iva:no-preview -->\n${md}`, transport);
+  await sendThroughOutbox(
+    `${md}\n<tg-button data="go">Go</tg-button>`,
+    transport,
+    { disablePreview: true },
+  );
+  await sendThroughOutbox(md, transport, {
+    disablePreview: true,
+    alwaysRich: true,
+  });
+  assert.deepEqual(
+    sent.map(({ kind }) => kind),
+    ["html", "rich", "rich"],
+  );
+  assert.match(sent[0].text, /<blockquote expandable>/u);
+  assert.doesNotMatch(sent[0].text, /iva:/u);
+});
+
 await test("HTML transport receives intact link addresses from Markdown", async () => {
   const { sent, transport } = stub();
   const result = await sendThroughOutbox(

@@ -1,0 +1,63 @@
+{
+  "plan_id": "hilbert-034-rich-digests",
+  "project": "hilbert-agent",
+  "profile": "hardened",
+  "outcome": "Deliver offline Swiss-editorial PNG digest cards via scrubbed headless Chromium, disable Telegram link previews across both channel and cron transports (<!-- iva:no-preview --> or >=2 distinct links), add owner-only tracked_repos (safe GitHub Releases Atom + weekly stars radar), remove HQ/factory from personal digests, and split digests into 3 cadences using Markdown links and <details>.",
+  "spec_path": "docs/specs/HILBERT_0_3_4_RICH_DIGESTS.md",
+  "tickets": [
+    {
+      "id_ref": "DIG-T1",
+      "title": "Add link_preview suppression (channel + cron) and offline Swiss HTML-to-PNG digest_card tool",
+      "dod": "Looping leading marker parser handles <!-- iva:silent --> and <!-- iva:no-preview --> in either order across agent/channels/telegram.ts and scripts/lib/telegram-send.ts; sendThroughOutbox computes effectiveDisablePreview across rendered HTML of non-widget text parts and skips sendRichFirst only when !alwaysRich && effectiveDisablePreview && !hasRichButtons (preserving sendTelegramRich/alwaysRich:true even with >=2 links) so chunked HTML and sendPlain fallback carry link_preview_options: { is_disabled: true } for explicit marker or whole-message >=2 distinct links (preserving single-link previews); agent/lib/digest-card.ts renders XSS-escaped text-node-only Swiss HTML to PNG via scrubbed offline chrome-headless-shell with pathToFileURL, process-group kill, tmpOut->IHDR(1080x200..2400)->safeWriteFileAtomic into realpath vault/attachments/digests/ (0600); flat-schema owner-only render-only agent/tools/digest_card.ts passes tool-wire-schema and authored-tree-guard; scripts/evals/detectors.ts includes digest_card and tracked_repos; all tests pass.",
+      "allowed_paths": [
+        "agent/lib/telegram-delivery.ts",
+        "agent/lib/telegram-delivery.test.ts",
+        "agent/lib/outbox.ts",
+        "agent/lib/outbox.test.ts",
+        "agent/channels/telegram.ts",
+        "agent/channels/telegram.test.ts",
+        "scripts/lib/telegram-send.ts",
+        "scripts/lib/telegram-send.test.ts",
+        "agent/lib/digest-card.ts",
+        "agent/lib/digest-card.test.ts",
+        "agent/tools/digest_card.ts",
+        "agent/tools/digest_card.test.ts",
+        "scripts/evals/detectors.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "brownfield",
+      "security_audit": true
+    },
+    {
+      "id_ref": "DIG-T2",
+      "title": "Add owner-only tracked_repos registry with safe GitHub Releases Atom and weekly stars radar",
+      "dod": "tracked-repos.json uses dedicated .lock with withFileLock + safe-fs atomic 0600 writes, ENOENT seeding of 10 starter repos inside lock, strict validateRepoSlug rejecting ./.. traversal; fetchRepoReleases and fetchWeeklyStarredRepos enforce redirect=error, 8s timeout, streaming caps (512KB/1MB), exact host allowlist, DOCTYPE/ENTITY reject, CDATA/XML-decode-then-strip-HTML, https link validation, sanitizeInbound surface=web DATA_ONLY, concurrency<=4, and 429/403 rate-limit header parsing; flat-schema owner-only agent/tools/tracked_repos.ts denies non-owner_dm with unauthorized_scope; all tests pass.",
+      "deps": [],
+      "allowed_paths": [
+        "agent/lib/tracked-repos.ts",
+        "agent/lib/tracked-repos.test.ts",
+        "agent/tools/tracked_repos.ts",
+        "agent/tools/tracked_repos.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "brownfield",
+      "security_audit": true
+    },
+    {
+      "id_ref": "DIG-T3",
+      "title": "Add Markdown-safe digest templates and non-vacuous digest-style eval suite",
+      "dod": "docs/specs/digest-templates.md defines the 3 Europe/Moscow cron prompts using Markdown links + <details> (zero HQ/Штаб, <!-- iva:no-preview -->, standalone <!-- iva:none --> for empty releases, all-chats SB coverage); evals/digest-style.test.ts (mkdtempSync cleanup, zero skipped probes) tests both channel and scripts/lib/telegram-send.ts preview suppression, concrete XSS payloads + CSP + zero external URLs, fail-closed real chrome-headless-shell render asserting IHDR 1080x200..2400 and non-uniform PNG bytes, tracked_repos security/CRUD/rate-limit, non-owner ACL deny on both tools, and prompt-template checklist assertions.",
+      "deps": ["DIG-T1", "DIG-T2"],
+      "allowed_paths": [
+        "docs/specs/digest-templates.md",
+        "evals/digest-style.test.ts"
+      ],
+      "priority": 1,
+      "stack": "typescript",
+      "field": "brownfield",
+      "security_audit": true
+    }
+  ]
+}
