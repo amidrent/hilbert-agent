@@ -51,7 +51,11 @@ type response struct {
 }
 
 func (s *server) rpc(op string, r p.Ref) (response, error) {
-	c, err := p.Dial(s.reloadSock, s.uid, time.Now().Add(5*time.Second))
+	timeout := 5 * time.Second
+	if op == "PREPARE" {
+		timeout = 20 * time.Second
+	}
+	c, err := p.Dial(s.reloadSock, s.uid, time.Now().Add(timeout))
 	if err != nil {
 		return response{}, err
 	}

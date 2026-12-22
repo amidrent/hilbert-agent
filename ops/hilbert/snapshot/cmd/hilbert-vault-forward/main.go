@@ -71,6 +71,7 @@ func upload(c *net.UnixConn, r input, n int64) error {
 	if _, err = c.Write([]byte{last}); err != nil {
 		return err
 	}
+	r.idle.Stop()
 	return c.CloseWrite()
 }
 func forward(c *net.UnixConn, r input, out io.Writer) error {
