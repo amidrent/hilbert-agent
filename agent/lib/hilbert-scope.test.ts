@@ -398,6 +398,8 @@ void test("scoped owner allowlist and guest isolation apply to HTTP sessions", (
   assert.equal(isToolAllowedForHilbertScope("bash", sandboxOwner, "http"), false);
   assert.equal(isToolAllowedForHilbertScope("hq_liaison", sandboxOwner, "http"), true);
   assert.equal(isToolAllowedForHilbertScope("hq_liaison", owner, "http"), false);
+  process.env.HILBERT_HUB_MODE = "1";
+  assert.equal(isToolAllowedForHilbertScope("todo", sandboxOwner, "http"), true);
 });
 
 void test("safe fs rejects symlinks, uses atomic replacement and serializes abortable kernel locks", async (t) => {

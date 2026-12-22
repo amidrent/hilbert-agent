@@ -245,7 +245,8 @@ void test("TestPollHandoff: missing ownership grant at startup exits 76 with dur
   assert.equal(latch.kind, "ownership");
   assert.equal(latch.bot_id, "74002");
   assert.equal(latch.host_id, "hub-test");
-  assert.equal(latch.generation, 1);
+  assert.equal(latch.block_all, true);
+  assert.equal(latch.generation, undefined);
   assert.match(latch.reason, /grant/u);
   assertRedacted(result, [TOKEN, CORE_BEARER]);
 });

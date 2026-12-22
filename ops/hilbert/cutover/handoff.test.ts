@@ -14,9 +14,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { stage, barrier } from "./barrier.ts";
-import { validatePlan, freeze, enablePoll } from "./handoff.ts";
+import { validatePlan, freeze, enablePoll, enableStack } from "./handoff.ts";
 import { nextAuthority } from "./authority.ts";
-import { mask, masked, poll, restore, limits } from "./units.ts";
+import { bridge, core, mask, masked, mcp, poll, relay, restore, limits } from "./units.ts";
 import { activeReturn } from "./proof.ts";
 import { digest } from "../bundle/release.ts";
 
@@ -96,6 +96,25 @@ test("freeze waits out HTTP; no start if a last-moment guard fails", async () =>
   assert.ok(!calls.some((c) => c.startsWith("start ")));
   enablePoll(() => {}, run);
   assert.equal(calls.at(-1), "start " + poll);
+});
+test("reverse stack restores worker units before start; only hub enables bridge", () => {
+  const calls: string[] = [];
+  const restoreUnit = (unit: string) => calls.push(`restore ${unit}`);
+  const run = (...args: string[]) => {
+    calls.push(args.join(" "));
+    return "";
+  };
+  enableStack(true, restoreUnit, run);
+  assert.deepEqual(
+    calls,
+    [relay, mcp, core].flatMap((unit) => [`restore ${unit}`, `enable --now ${unit}`]),
+  );
+  calls.length = 0;
+  enableStack(false, restoreUnit, run);
+  assert.deepEqual(
+    calls,
+    [bridge, relay, mcp, core].map((unit) => `enable --now ${unit}`),
+  );
 });
 test("full latest-state reverse rehearsal: real SQLite, offset and outbox barriers", async (t) => {
   const oldMask = process.umask(0o077);
@@ -288,6 +307,11 @@ test("unit limits, diagnostic policy, fail closed outside delegated core", () =>
         "StartLimitBurst=3",
       ])
         assert.ok(s.includes(key));
+    if (name === mcp) {
+      const start = s.split("\n").find((line) => line.startsWith("ExecStart="));
+      assert.ok(start?.includes("--snapshot-dir %h/.local/state/hilbert-sb/snapshots"));
+      assert.ok(start?.includes("--journal %h/.local/state/hilbert-sb/journal.json"));
+    }
     assert.ok(!s.includes("ExecStartPre=-"));
   }
   const dir = join(ops, "sandbox");

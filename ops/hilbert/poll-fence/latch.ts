@@ -11,18 +11,20 @@ export type ConflictLatch = {
   schema: typeof CONFLICT_LATCH_SCHEMA;
   bot_id: string;
   host_id: string;
-  generation: number;
   latched_at: string;
   reason: string;
   kind: ConflictLatchKind;
   acknowledged_at?: string;
   acknowledged_generation?: number;
-};
+} & (
+  | { generation: number; block_all?: never }
+  | { block_all: true; generation?: never }
+);
 
 export type ConflictLatchInput = {
   bot_id: string;
   host_id: string;
-  generation: number;
+  generation?: number;
   reason: string;
   kind: ConflictLatchKind;
   latched_at?: string;
@@ -30,6 +32,9 @@ export type ConflictLatchInput = {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const validGeneration = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
 export function sanitizeLatchReason(raw: unknown): string {
   const text =
@@ -66,8 +71,9 @@ export function parseConflictLatch(raw: string): ConflictLatch {
     parsed.schema !== CONFLICT_LATCH_SCHEMA ||
     !isValidBotId(parsed.bot_id) ||
     !isValidHostId(parsed.host_id) ||
-    !Number.isSafeInteger(parsed.generation) ||
-    (parsed.generation as number) <= 0 ||
+    (parsed.block_all === true
+      ? parsed.generation !== undefined
+      : parsed.block_all !== undefined || !validGeneration(parsed.generation)) ||
     typeof parsed.latched_at !== "string" ||
     !Number.isFinite(Date.parse(parsed.latched_at)) ||
     typeof parsed.reason !== "string" ||
@@ -76,8 +82,7 @@ export function parseConflictLatch(raw: string): ConflictLatch {
       (typeof parsed.acknowledged_at !== "string" ||
         !Number.isFinite(Date.parse(parsed.acknowledged_at)))) ||
     (parsed.acknowledged_generation !== undefined &&
-      (!Number.isSafeInteger(parsed.acknowledged_generation) ||
-        (parsed.acknowledged_generation as number) <= 0))
+      !validGeneration(parsed.acknowledged_generation))
   ) {
     throw new PollFenceFailure(
       "latch_invalid",
@@ -121,14 +126,23 @@ export async function writeConflictLatch(
   file: string,
   input: ConflictLatchInput,
 ): Promise<ConflictLatch> {
+  if (!isValidBotId(input.bot_id) || !isValidHostId(input.host_id)) {
+    throw new PollFenceFailure(
+      "latch_invalid",
+      "conflict latch requires valid bot_id and host_id",
+      input.kind === "ownership" ? 76 : 75,
+    );
+  }
+  // A later ownership failure must not downgrade an emergency latch.
+  const existing = await readConflictLatch(file);
+  if (existing?.block_all && !existing.acknowledged_at) return existing;
   const latch: ConflictLatch = {
     schema: CONFLICT_LATCH_SCHEMA,
-    bot_id: isValidBotId(input.bot_id) ? input.bot_id : "1",
-    host_id: isValidHostId(input.host_id) ? input.host_id : "unknown",
-    generation:
-      Number.isSafeInteger(input.generation) && input.generation > 0
-        ? input.generation
-        : 1,
+    bot_id: input.bot_id,
+    host_id: input.host_id,
+    ...(validGeneration(input.generation)
+      ? { generation: input.generation }
+      : { block_all: true as const }),
     latched_at: input.latched_at ?? new Date().toISOString(),
     reason: sanitizeLatchReason(input.reason),
     kind: input.kind,
@@ -149,11 +163,12 @@ export async function assertNoBlockingLatch({
   const latch = await readConflictLatch(file);
   if (latch === null) return null;
   if (latch.acknowledged_at !== undefined) return null;
-  if (latch.generation < generation) return null;
+  if (!latch.block_all && latch.generation < generation) return null;
   const exitCode = latch.kind === "ownership" ? 76 : 75;
+  const scope = latch.block_all ? "all generations" : `generation ${latch.generation}`;
   throw new PollFenceFailure(
     `latch_${latch.kind}`,
-    `unacknowledged ${latch.kind} latch for generation ${latch.generation}: ${latch.reason}`,
+    `unacknowledged ${latch.kind} latch for ${scope}: ${latch.reason}`,
     exitCode,
   );
 }
@@ -171,6 +186,7 @@ export async function acknowledgeSupersededLatch({
   if (
     latch === null ||
     latch.acknowledged_at !== undefined ||
+    latch.block_all ||
     latch.generation >= generation
   ) {
     return latch;
@@ -187,19 +203,15 @@ export async function acknowledgeSupersededLatch({
 }
 
 export function isTelegramConflictPayload(value: unknown): boolean {
-  if (value === null || value === undefined) return false;
-  if (typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  if (record.error_code === 409 || record.status === 409 || record.statusCode === 409)
-    return true;
-  for (const key of ["description", "message", "reason"]) {
-    const text = record[key];
-    if (
-      typeof text === "string" &&
-      (/\b409\b/u.test(text) || /conflict/iu.test(text))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  if (!isRecord(value)) return false;
+  return (
+    value.error_code === 409 ||
+    value.status === 409 ||
+    value.statusCode === 409 ||
+    [value.description, value.message, value.reason].some(
+      (text) =>
+        typeof text === "string" &&
+        /^Conflict:\s*terminated by other getUpdates request/iu.test(text),
+    )
+  );
 }

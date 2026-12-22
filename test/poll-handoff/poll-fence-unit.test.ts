@@ -29,6 +29,7 @@ import {
   revokeOwnershipGrant,
 } from "../../ops/hilbert/poll-fence/grant.ts";
 import {
+  acknowledgeSupersededLatch,
   assertNoBlockingLatch,
   isTelegramConflictPayload,
   readConflictLatch,
@@ -48,6 +49,7 @@ import {
   assertPrimaryPollOwnership,
   pollConflictLatchFile,
   pollGenerationFile,
+  recordTelegramConflictLatch,
 } from "../../scripts/poller/poll-fence-runtime.ts";
 import {
   TelegramSendJournal,
@@ -350,15 +352,6 @@ void test("conflict latch blocks same generation, accepts higher generation, and
   });
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.doesNotMatch(latch.reason, /secret-token-value/u);
-  assert.equal(isTelegramConflictPayload({ error_code: 409 }), true);
-  assert.equal(
-    isTelegramConflictPayload({
-      ok: false,
-      description: "Conflict: terminated by other getUpdates request",
-    }),
-    true,
-  );
-  assert.equal(isTelegramConflictPayload({ ok: false, description: "webhook" }), false);
 
   await assert.rejects(
     assertNoBlockingLatch({ file, generation: 2 }),
@@ -371,6 +364,99 @@ void test("conflict latch blocks same generation, accepts higher generation, and
       error instanceof PollFenceFailure && error.exitCode === 75,
   );
   assert.equal(await assertNoBlockingLatch({ file, generation: 3 }), null);
+});
+
+void test("unknown generation blocks all grants until explicitly cleared; invalid identity is rejected", async (t) => {
+  const dir = await tempDir(t);
+  const file = pollConflictLatchFile(dir);
+  const input = {
+    bot_id: "74002",
+    host_id: "hub-test",
+    kind: "conflict" as const,
+    reason: "emergency",
+  };
+  for (const invalid of [{ bot_id: "bad" }, { host_id: "" }]) {
+    await assert.rejects(writeConflictLatch(file, { ...input, ...invalid }), {
+      code: "latch_invalid",
+    });
+    assert.equal(await readConflictLatch(file), null);
+  }
+  for (const generation of [undefined, 0, -1, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    const latch = await writeConflictLatch(file, { ...input, generation });
+    assert.equal(latch.block_all, true);
+    assert.equal(latch.generation, undefined);
+    await acknowledgeSupersededLatch({ file, generation: 2 });
+    await writeConflictLatch(file, { ...input, kind: "ownership", generation: 2 });
+    assert.deepEqual(await readConflictLatch(file), latch);
+    for (const requested of [2, 3, Number.MAX_SAFE_INTEGER]) {
+      await assert.rejects(assertNoBlockingLatch({ file, generation: requested }), {
+        code: "latch_conflict",
+        exitCode: 75,
+      });
+    }
+    await rm(file);
+  }
+});
+
+void test("Telegram conflict without a verified poll context cannot assume a generation", async (t) => {
+  const dataDir = await tempDir(t);
+  const original = process.env;
+  process.env = { ...original, HILBERT_HOST_ID: "hub-test" };
+  delete process.env.HILBERT_HOST_ID_FILE;
+  t.after(() => { process.env = original; });
+  await persistHighWaterGeneration(pollGenerationFile(dataDir), 2);
+  const latch = await recordTelegramConflictLatch({
+    dataDir,
+    context: null,
+    botToken: "74002:test-token",
+    reason: "Conflict",
+  });
+  assert.equal(latch.block_all, true);
+  await assert.rejects(
+    assertNoBlockingLatch({ file: pollConflictLatchFile(dataDir), generation: 3 }),
+    { code: "latch_conflict", exitCode: 75 },
+  );
+});
+
+void test("unreadable high-water latches ownership even after a higher grant is installed", async (t) => {
+  const dataDir = await tempDir(t);
+  const env = {
+    HILBERT_POLL_FENCE: "1",
+    HILBERT_HOST_ID: "hub-test",
+    HILBERT_POLL_GRANT_FILE: join(dataDir, "grant.json"),
+  };
+  const startup = () => assertPrimaryPollOwnership({ dataDir, env, botToken: "74002:test-token" });
+  await writeFile(pollGenerationFile(dataDir), "{}", { mode: 0o600 });
+  await assert.rejects(startup(), { code: "generation_state_invalid" });
+  assert.equal((await readConflictLatch(pollConflictLatchFile(dataDir)))?.block_all, true);
+  await rm(pollGenerationFile(dataDir));
+  await issueOwnershipGrant({
+    file: env.HILBERT_POLL_GRANT_FILE,
+    botId: "74002",
+    hostId: "hub-test",
+    generation: 8,
+  });
+  await assert.rejects(startup(), { code: "latch_ownership", exitCode: 76 });
+});
+
+void test("only numeric 409 or Telegram's explicit getUpdates conflict triggers the latch", () => {
+  for (const key of ["error_code", "status", "statusCode"]) {
+    assert.equal(isTelegramConflictPayload({ [key]: 409 }), true);
+    assert.equal(isTelegramConflictPayload({ [key]: "409" }), false);
+  }
+  for (const key of ["description", "message", "reason"]) {
+    assert.equal(isTelegramConflictPayload({
+      [key]: "Conflict: terminated by other getUpdates request",
+    }), true);
+    for (const text of [
+      "429 Too Many Requests: retry after 409",
+      "merge conflict in caption",
+      "prefix Conflict: terminated by other getUpdates request",
+      "webhook",
+    ]) {
+      assert.equal(isTelegramConflictPayload({ error_code: 429, [key]: text }), false);
+    }
+  }
 });
 
 void test("core readiness probe requires authenticated loopback ok:true", async () => {
@@ -647,6 +733,74 @@ void test("fenced batch skips invalid updates, dedupes cross-replays and marks s
     status: "dispatched",
   });
   assert.equal((await loadDurableInbox(inboxFile)).entries["74002:13"]?.status, "dispatched");
+});
+
+void test("pruning preserves each bot's highest ID and pending work even above the cap", async (t) => {
+  const dir = await tempDir(t);
+  const inboxFile = join(dir, "inbox.json");
+  const offsetFile = join(dir, "offset.json");
+  await commitBatchToDurableInbox({
+    file: inboxFile,
+    botId: "74002",
+    items: [
+      { skipped: null, updateId: 101 },
+      { update: messageUpdate(90) },
+      { skipped: null, updateId: 99 },
+    ],
+  });
+  await commitBatchToDurableInbox({
+    file: inboxFile,
+    botId: "74003",
+    items: [{ skipped: null, updateId: 10 }, { skipped: null, updateId: 9 }],
+    maxEntries: 1,
+  });
+  const doc = await loadDurableInbox(inboxFile);
+  assert.deepEqual(Object.keys(doc.entries).sort(), ["74002:101", "74002:90", "74003:10"]);
+  assert.deepEqual(doc.prunedThroughByBot, { "74002": 99, "74003": 9 });
+  await markDurableInboxEntry({ file: inboxFile, botId: "74002", updateId: 90, status: "dispatched" });
+  await saveOffset(101, { file: offsetFile });
+  const behind = await verifyDurableOffsetContinuity({ inboxFile, offsetFile });
+  assert.equal(behind.highestDurableUpdateId, 101);
+  assert.equal(behind.ok, false);
+  await saveOffset(102, { file: offsetFile });
+  assert.equal((await verifyDurableOffsetContinuity({ inboxFile, offsetFile })).ok, true);
+  const truncated = await loadDurableInbox(inboxFile);
+  delete truncated.entries["74002:101"];
+  await writeFile(inboxFile, JSON.stringify(truncated));
+  assert.match((await verifyDurableOffsetContinuity({ inboxFile, offsetFile })).reason ?? "", /floor/u);
+});
+
+void test("pruning evicts lowest IDs first and replay at or below the persisted floor never dispatches", async (t) => {
+  const inboxFile = join(await tempDir(t), "inbox.json");
+  const botId = "74002";
+  const handled: number[] = [];
+  const batch = (ids: number[]) => processFencedPollBatch({
+    botId,
+    inboxFile,
+    items: ids.map((id) => ({ update: messageUpdate(id) })),
+    offset: 12,
+    saveOffsetImpl: async () => assert.fail("offset must not advance"),
+    processUpdate: async (update) => {
+      handled.push(update.update_id);
+      return {};
+    },
+  });
+  await batch([11, 9, 5, 7]);
+  assert.deepEqual(handled, [5, 7, 9, 11]);
+  await commitBatchToDurableInbox({ file: inboxFile, botId, items: [], maxEntries: 2 });
+  const doc = await loadDurableInbox(inboxFile);
+  assert.deepEqual(Object.keys(doc.entries).sort(), ["74002:11", "74002:9"]);
+  assert.equal(doc.prunedThroughByBot[botId], 7);
+  const replay = await batch([5, 6, 7]);
+  assert.equal(replay.duplicates, 3);
+  assert.equal(replay.added, 0);
+  assert.equal(replay.processed, 0);
+  assert.deepEqual(handled, [5, 7, 9, 11]);
+  assert.deepEqual(await loadDurableInbox(inboxFile), doc);
+  const other = await commitBatchToDurableInbox({
+    file: inboxFile, botId: "74003", items: [{ update: messageUpdate(7) }],
+  });
+  assert.deepEqual(other.added, ["74003:7"]);
 });
 
 void test("pending sends journal records pending, completed, uncertain and freeze flush", async (t) => {

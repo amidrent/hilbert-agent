@@ -598,6 +598,7 @@ export const SANDBOX_OWNER_ALLOWED_TOOLS = new Set([
   "send_gif",
   "send_voice",
   "ask_question",
+  "todo",
   "load_skill",
 ]);
 

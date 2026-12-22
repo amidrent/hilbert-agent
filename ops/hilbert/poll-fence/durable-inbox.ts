@@ -19,6 +19,7 @@ export type DurableInboxEntry = {
 export type DurableInboxDocument = {
   schema: typeof DURABLE_INBOX_SCHEMA;
   entries: Record<string, DurableInboxEntry>;
+  prunedThroughByBot: Record<string, number>;
 };
 
 export type DurableInboxBatchItem =
@@ -47,7 +48,15 @@ export function durableInboxKey(botId: string, updateId: number): string {
 }
 
 export function createEmptyDurableInbox(): DurableInboxDocument {
-  return { schema: DURABLE_INBOX_SCHEMA, entries: {} };
+  return { schema: DURABLE_INBOX_SCHEMA, entries: {}, prunedThroughByBot: {} };
+}
+
+function highestByBot(entries: DurableInboxEntry[]): Record<string, number> {
+  const highest: Record<string, number> = {};
+  for (const { bot_id, update_id } of entries) {
+    highest[bot_id] = Math.max(highest[bot_id] ?? -1, update_id);
+  }
+  return highest;
 }
 
 export function parseDurableInbox(raw: string): DurableInboxDocument {
@@ -65,7 +74,8 @@ export function parseDurableInbox(raw: string): DurableInboxDocument {
   if (
     !isRecord(parsed) ||
     parsed.schema !== DURABLE_INBOX_SCHEMA ||
-    !isRecord(parsed.entries)
+    !isRecord(parsed.entries) ||
+    (parsed.prunedThroughByBot !== undefined && !isRecord(parsed.prunedThroughByBot))
   ) {
     throw new PollFenceFailure(
       "durable_inbox_invalid_schema",
@@ -115,7 +125,30 @@ export function parseDurableInbox(raw: string): DurableInboxDocument {
     }
     entries[key] = rawEntry as unknown as DurableInboxEntry;
   }
-  return { schema: DURABLE_INBOX_SCHEMA, entries };
+  // Legacy v1 inboxes have no floor. Every persisted floor must be backed
+  // by a higher retained update so continuity cannot pass on truncated state.
+  const prunedThroughByBot: Record<string, number> = {};
+  const floors = Object.entries(parsed.prunedThroughByBot ?? {});
+  if (floors.length) {
+    const highest = highestByBot(Object.values(entries));
+    for (const [botId, floor] of floors) {
+      if (
+        !isValidBotId(botId) ||
+        typeof floor !== "number" ||
+        !Number.isSafeInteger(floor) ||
+        floor < 0 ||
+        floor >= (highest[botId] ?? -1)
+      ) {
+        throw new PollFenceFailure(
+          "durable_inbox_invalid_floor",
+          "durable poll inbox has invalid dedup floor",
+          1,
+        );
+      }
+      prunedThroughByBot[botId] = floor;
+    }
+  }
+  return { schema: DURABLE_INBOX_SCHEMA, entries, prunedThroughByBot };
 }
 
 export async function loadDurableInbox(
@@ -155,23 +188,21 @@ async function writeDurableInbox(
 function pruneDurableInbox(
   document: DurableInboxDocument,
   maxEntries = 4096,
-): DurableInboxDocument {
-  const list = Object.entries(document.entries);
-  if (list.length <= maxEntries) return document;
-  let excess = list.length - maxEntries;
-  const kept: [string, DurableInboxEntry][] = [];
-  for (const item of list) {
-    const entry = item[1];
-    if (excess > 0 && entry.status !== "ingested") {
-      excess -= 1;
-      continue;
-    }
-    kept.push(item);
+): boolean {
+  const entries = Object.values(document.entries);
+  if (entries.length <= maxEntries) return false;
+  const highest = highestByBot(entries);
+  // The cap is soft: never discard pending work or a bot's offset anchor.
+  const evicted = entries
+    .filter((e) => e.status !== "ingested" && e.update_id < highest[e.bot_id])
+    .sort((a, b) => a.update_id - b.update_id)
+    .slice(0, entries.length - maxEntries);
+  const floors = document.prunedThroughByBot;
+  for (const { bot_id, update_id } of evicted) {
+    delete document.entries[durableInboxKey(bot_id, update_id)];
+    floors[bot_id] = Math.max(floors[bot_id] ?? -1, update_id);
   }
-  return {
-    schema: DURABLE_INBOX_SCHEMA,
-    entries: Object.fromEntries(kept),
-  };
+  return evicted.length > 0;
 }
 
 export async function commitBatchToDurableInbox({
@@ -213,7 +244,10 @@ export async function commitBatchToDurableInbox({
     highestUpdateId =
       highestUpdateId === null ? updateId : Math.max(highestUpdateId, updateId);
     const key = durableInboxKey(botId, updateId);
-    if (Object.hasOwn(document.entries, key)) {
+    if (
+      updateId <= (document.prunedThroughByBot[botId] ?? -1) ||
+      Object.hasOwn(document.entries, key)
+    ) {
       duplicates += 1;
       continue;
     }
@@ -238,11 +272,11 @@ export async function commitBatchToDurableInbox({
     added.push(key);
   }
   const pruned = pruneDurableInbox(document, maxEntries);
-  if (added.length > 0 || pruned !== document) {
-    await writeDurableInbox(file, pruned);
+  if (added.length > 0 || pruned) {
+    await writeDurableInbox(file, document);
   }
   return {
-    document: pruned,
+    document,
     highestUpdateId,
     added,
     duplicates,

@@ -16,6 +16,27 @@ import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { readJSON, signedBytes, verifyRuntime, digest } from "./release.ts";
 
+test("archive accepts ..foo but rejects parent traversal in relative link targets", () => {
+  execFileSync("python3", ["-B", "-c", `
+from archive import check
+from tarfile import TarInfo, SYMTYPE
+
+def check_link(target):
+    entry = TarInfo('alias')
+    entry.type = SYMTYPE
+    entry.linkname = target
+    check([entry], {'alias': ['link', target]})
+
+check_link('..foo')
+for target in ('..', '../escape', 'dir/../../escape'):
+    try:
+        check_link(target)
+    except ValueError:
+        continue
+    raise AssertionError(target)
+`], { cwd: import.meta.dirname });
+});
+
 test("real worker bundle: isolated signing, tamper, ABI/arch, offline install and verified rollback", (t) => {
   const temp = mkdtempSync(join(tmpdir(), "release-"));
   t.after(() => rmSync(temp, { recursive: true, force: true }));

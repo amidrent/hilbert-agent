@@ -118,6 +118,16 @@ export async function freeze(run = ctl, wait = sleep) {
   );
   empty(group);
 }
+export function enableStack(
+  reverse: boolean,
+  restoreUnit: (unit: string) => void,
+  run = ctl,
+) {
+  for (const unit of reverse ? [relay, mcp, core] : [bridge, relay, mcp, core]) {
+    if (reverse) restoreUnit(unit);
+    run("enable", "--now", unit);
+  }
+}
 export function enablePoll(check: () => void, run = ctl, install = () => {}) {
   check();
   run("unmask", poll);
@@ -294,16 +304,14 @@ async function main() {
   if (phase === "stack") {
     await checkState();
     guard();
-    for (const unit of [bridge, relay, mcp, core]) {
-      if (reverse && unit !== bridge)
-        restore(
-          home,
-          join(state, "hilbert-fences", String(p.generation - 1)),
-          unit,
-          p.unit_sha256[unit],
-        );
-      ctl("enable", "--now", unit);
-    }
+    enableStack(reverse, (unit) =>
+      restore(
+        home,
+        join(state, "hilbert-fences", String(p.generation - 1)),
+        unit,
+        p.unit_sha256[unit],
+      ),
+    );
     await ready();
     return { ready: true };
   }

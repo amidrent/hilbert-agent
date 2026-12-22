@@ -82,7 +82,7 @@ async function latchOwnershipFailure({
   botToken: string | undefined;
   hostId: string;
   botId: string;
-  generation: number;
+  generation: number | undefined;
   logImpl: (...args: unknown[]) => void;
   failure: PollFenceFailure;
 }): Promise<never> {
@@ -93,7 +93,7 @@ async function latchOwnershipFailure({
     await writeConflictLatch(pollConflictLatchFile(dataDir), {
       bot_id: botId,
       host_id: hostId,
-      generation: Number.isSafeInteger(generation) && generation > 0 ? generation : 1,
+      generation,
       reason,
       kind: "ownership",
     });
@@ -122,45 +122,10 @@ export async function assertPrimaryPollOwnership({
   if (!isPollFenceEnabled(env)) return null;
   const highWaterFile = pollGenerationFile(dataDir);
   const latchFile = pollConflictLatchFile(dataDir);
-  let botId = "1";
-  let hostId = "unknown";
-  let highWater = 0;
-  let generation = 1;
-
-  try {
-    botId = resolveBotIdFromToken(botToken);
-  } catch (error) {
-    const failure =
-      error instanceof PollFenceFailure
-        ? error
-        : new PollFenceFailure("bot_token_invalid", "invalid primary bot token");
-    return latchOwnershipFailure({
-      dataDir,
-      botToken,
-      hostId,
-      botId,
-      generation,
-      logImpl,
-      failure,
-    });
-  }
-  try {
-    hostId = await resolveHostId(env);
-  } catch (error) {
-    const failure =
-      error instanceof PollFenceFailure
-        ? error
-        : new PollFenceFailure("host_id_invalid", "invalid host identity");
-    return latchOwnershipFailure({
-      dataDir,
-      botToken,
-      hostId,
-      botId,
-      generation,
-      logImpl,
-      failure,
-    });
-  }
+  // Reject invalid identities before attempting to persist an ownership latch.
+  const botId = resolveBotIdFromToken(botToken);
+  const hostId = await resolveHostId(env);
+  let highWater: number;
   try {
     highWater = await readHighWaterGeneration(highWaterFile);
   } catch (error) {
@@ -171,18 +136,16 @@ export async function assertPrimaryPollOwnership({
             "generation_state_invalid",
             "persisted generation state is unreadable",
           );
-    generation = Math.max(1, highWater);
     return latchOwnershipFailure({
       dataDir,
       botToken,
       hostId,
       botId,
-      generation,
+      generation: undefined,
       logImpl,
       failure,
     });
   }
-  generation = Math.max(1, highWater);
   const grantFile = env.HILBERT_POLL_GRANT_FILE?.trim() || "";
   if (!grantFile) {
     return latchOwnershipFailure({
@@ -190,7 +153,7 @@ export async function assertPrimaryPollOwnership({
       botToken,
       hostId,
       botId,
-      generation,
+      generation: highWater,
       logImpl,
       failure: new PollFenceFailure(
         "grant_path_missing",
@@ -207,7 +170,7 @@ export async function assertPrimaryPollOwnership({
       botToken,
       hostId,
       botId,
-      generation,
+      generation: highWater,
       logImpl,
       failure: new PollFenceFailure(
         `grant_${reason}`,
@@ -216,7 +179,7 @@ export async function assertPrimaryPollOwnership({
     });
   }
   const grant = status.grant;
-  generation = Math.max(grant.generation, highWater, 1);
+  const generation = Math.max(grant.generation, highWater);
   try {
     assertGrantMatches({
       grant,
@@ -287,43 +250,16 @@ export async function recordTelegramConflictLatch({
   logImpl?: (...args: unknown[]) => void;
 }): Promise<ConflictLatch> {
   const redacted = redactPollDiagnostic(reason, [botToken ?? ""]);
-  let botId = context?.botId;
-  let hostId = context?.hostId;
-  let generation = context?.generation;
-  if (!botId) {
-    try {
-      botId = resolveBotIdFromToken(botToken);
-    } catch {
-      botId = "1";
-    }
-  }
-  if (!hostId) {
-    try {
-      hostId = await resolveHostId(process.env);
-    } catch {
-      hostId = "unknown";
-    }
-  }
-  if (!generation) {
-    try {
-      generation = Math.max(
-        1,
-        await readHighWaterGeneration(pollGenerationFile(dataDir)),
-      );
-    } catch {
-      generation = 1;
-    }
-  }
   const latch = await writeConflictLatch(pollConflictLatchFile(dataDir), {
-    bot_id: botId,
-    host_id: hostId,
-    generation,
+    bot_id: context?.botId ?? resolveBotIdFromToken(botToken),
+    host_id: context?.hostId ?? (await resolveHostId()),
+    generation: context?.generation,
     reason: redacted,
     kind: "conflict",
   });
   try {
     logImpl(
-      `[poll-fence] telegram conflict latched at generation ${latch.generation}:`,
+      `[poll-fence] telegram conflict latched (generation: ${latch.generation ?? "all"}):`,
       redacted,
     );
   } catch {

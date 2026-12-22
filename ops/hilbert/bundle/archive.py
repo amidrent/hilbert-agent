@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import sys
 import tarfile
@@ -43,7 +43,8 @@ def check(archive, expected):
         seen.add(name)
         if entry.issym():
             link = entry.linkname
-            require(not os.path.isabs(link) and not os.path.normpath(path.parent / link).startswith('..'))
+            norm = os.path.normpath(path.parent / link)
+            require(not os.path.isabs(link) and '..' not in PurePosixPath(norm).parts)
             record = ['link', link]
         else:
             require(entry.isfile() and not entry.sparse)
