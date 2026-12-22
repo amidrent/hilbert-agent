@@ -22,12 +22,38 @@ valid_https_url() {
   fi
 }
 
-(( $# == 0 )) || fail 'unexpected arguments'
+mode=legacy
+[[ ${HILBERT_HUB_MODE:-} != 1 ]] || mode=core
+(( $# <= 1 )) || fail 'unexpected arguments'
+case ${1:-} in
+  --hub-mode) mode=core ;;
+  --hub-poll) mode=poll ;;
+  --hub-relay) mode=relay ;;
+  '') ;;
+  *) fail 'unexpected arguments' ;;
+esac
 # Under systemd, %h is the user database home, not an EnvironmentFile override.
 if [[ -n ${INVOCATION_ID:-} ]]; then
   [[ $HOME == "$(getent passwd "$UID" | cut -d: -f6)" ]] || fail 'invalid service home'
 fi
 file="$HOME/.config/hilbert-prod/hilbert.env"
+ro=$HOME/.config/hilbert-v4/hq-relay-ro.token
+rw=$HOME/.config/hilbert-v4/hq-relay.token
+case $mode in
+  relay)
+    private_file "$ro" relay-ro; private_file "$rw" relay-rw
+    private_file "$HOME/.config/df3/bridge.token" bridge
+    [[ -x $HOME/.local/bin/bb ]] || fail 'missing local BB'
+    [[ $(tr -d '[:space:]' < "$ro") != "$(tr -d '[:space:]' < "$rw")" ]] || fail 'relay tokens coincide'
+    exit 0 ;;
+  poll)
+    file=$HOME/.config/hilbert-prod/poll.env
+    private_file "$rw" relay-rw
+    [[ ${HQ_RELAY_TOKEN_FILE:-$rw} == "$rw" ]] || fail 'invalid poll relay' ;;
+  core)
+    private_file "$ro" relay-ro
+    [[ ${HQ_RELAY_TOKEN_FILE:-$ro} == "$ro" && ! -v HQ_RELAY_TOKEN && ! -v HQ_RELAY_RW_TOKEN && ! -v HQ_RELAY_RW_TOKEN_FILE && ! -v TELEGRAM_BOT_TOKEN && ! -v TELEGRAM_BOT_TOKEN_FILE ]] || fail 'core credential boundary' ;;
+esac
 private_file "$file" hilbert.env
 # Bash would otherwise silently discard NUL bytes in a line-oriented read.
 if IFS= read -r -d '' _ < "$file"; then fail 'invalid hilbert.env bytes'; fi
@@ -42,8 +68,28 @@ while IFS= read -r line || [[ -n $line ]]; do
     HQ_RELAY_TOKEN|HQ_RELAY_TOKEN_FILE|SECOND_BRAIN_MCP_TOKEN|IVA_ENV_FILE|ASSISTANT_DATA_DIR|ASSISTANT_VAULT_DIR|IVA_LOCK_DIR|IVA_ROOT|HOST|PORT|IVA_PORT|ASSISTANT_HOST|WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS|HILBERT_ENABLED|HILBERT_SANDBOX_SCOPED_AUTH|TELEGRAM_MIGRATION_NO_DROP|HILBERT_ALLOW_UNCONFINED_TEST|PATH|HOME|ASSISTANT_BEARER_FILE|ANTIGRAVITY_COMMAND|AGY_COMMAND|CLAUDE_COMMAND|OLLAMA_BASE_URL|NODE_OPTIONS|LD_*|BASH_ENV|ENV|INVOCATION_ID)
       fail "forbidden hilbert.env key: $key" ;;
   esac
+  if [[ $mode != legacy ]]; then
+    case $mode:$key in
+      poll:TELEGRAM_BOT_TOKEN|*:TELEGRAM_WEBHOOK_SECRET_TOKEN|*:TELEGRAM_ALLOWED_USER_IDS|*:OWNER_USER_ID|*:ASSISTANT_BEARER|*:TELEGRAM_ALLOWED_GROUP_IDS|*:OWNER_FACTORY_GROUP_ID|*:HILBERT_PRIMARY_BOT_ID) ;;
+      core:MODEL_PROVIDER|core:OPENROUTER_MODEL|core:OPENROUTER_API_KEY|core:OPENCODE_MODEL|core:OPENCODE_API_KEY|core:CUSTOM_MODEL|core:CUSTOM_API_KEY|core:CUSTOM_BASE_URL|core:HILBERT_GUEST_MODEL|core:HILBERT_GUEST_PROVIDER|core:HILBERT_GUEST_DAILY_LIMIT|core:SECOND_BRAIN_MCP_URL|core:SECOND_BRAIN_MCP_TOKEN_FILE|core:HQ_RELAY_URL) ;;
+      *) fail 'forbidden hub assignment' ;;
+    esac
+  fi
   values[$key]=$value
 done < "$file"
+
+if [[ $mode != legacy ]]; then
+  for key in HILBERT_PRIMARY_BOT_ID TELEGRAM_WEBHOOK_SECRET_TOKEN TELEGRAM_ALLOWED_USER_IDS OWNER_USER_ID ASSISTANT_BEARER; do
+    [[ -n ${values[$key]:-} ]] || fail "missing $key"
+  done
+  [[ ${values[HILBERT_PRIMARY_BOT_ID]} =~ ^[1-9][0-9]*$ && ${values[OWNER_USER_ID]} =~ ^[1-9][0-9]*$ && ,${values[TELEGRAM_ALLOWED_USER_IDS]}, == *",${values[OWNER_USER_ID]},"* ]] || fail 'invalid hub principal'
+  if [[ $mode == poll ]]; then
+    [[ ${values[TELEGRAM_BOT_TOKEN]:-} == "${values[HILBERT_PRIMARY_BOT_ID]}:"?* ]] || fail 'missing or mismatched poll credential'
+    exit 0
+  fi
+  [[ ${values[MODEL_PROVIDER]:-} =~ ^(opencode|openrouter|custom)$ ]] || fail 'hub requires HTTP provider'
+  [[ ${values[HILBERT_GUEST_PROVIDER]:-custom} == custom ]] || fail 'unsafe guest provider'
+fi
 
 # /model retains inactive providers' settings. Never accept a runtime fallback
 # for the active model, even when that provider has a built-in default.
@@ -62,6 +108,15 @@ key=${provider^^}_MODEL
 model=${values[$key]:-}
 if [[ $provider == opencode ]]; then model=${model#opencode-go/}; fi
 [[ $model =~ ^[a-zA-Z0-9._:/-]+$ ]] || fail "missing or invalid $key"
+
+if [[ $mode == core ]]; then
+  [[ ${values[SECOND_BRAIN_MCP_URL]:-} == http://127.0.0.1:18743/mcp && ${values[HQ_RELAY_URL]:-} == http://127.0.0.1:18742 ]] || fail 'invalid local endpoints'
+  sb=$HOME/.config/hilbert-v4/sb-mcp.token
+  [[ ${values[SECOND_BRAIN_MCP_TOKEN_FILE]:-} == "$sb" ]] || fail 'invalid MCP credential'
+  private_file "$sb" sb-mcp
+  [[ $provider != custom || -n ${values[CUSTOM_API_KEY]:-} ]] || fail 'missing CUSTOM_API_KEY'
+  exit 0
+fi
 
 for assignment in ANTIGRAVITY_PERMISSIONS=autonomous ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS=1 \
   HILBERT_GUEST_PROVIDER=custom HILBERT_GUEST_MODEL=gemini-helium SEARCH_PROVIDER=gemini \

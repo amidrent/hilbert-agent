@@ -1,0 +1,27 @@
+[Unit]
+Description=Private Hilbert FTS-only MCP (127.0.0.1:18743)
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+Slice=hilbert.slice
+MemoryAccounting=yes
+MemoryHigh=448M
+MemoryMax=544M
+MemorySwapMax=0
+OOMPolicy=stop
+KillMode=control-group
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+RuntimeDirectory=hilbert-sb
+RuntimeDirectoryMode=0700
+WorkingDirectory=%h/projects/hilbert-runtime/current
+Environment=NODE_OPTIONS=--max-old-space-size=320
+ReadOnlyPaths=%h/.local/state/hilbert-sb/snapshots
+ExecStart=/usr/bin/env -i HOME=%h NODE_OPTIONS=--max-old-space-size=320 SB_PROJECTS=shared %h/projects/hilbert-runtime/current/ops/hilbert/sandbox/fts-start.sh %h/projects/hilbert-runtime/current/bin/node private/bin/sb-mcp.mjs --fts-only --project shared --http 18743 --reload-sock %t/hilbert-sb/reload.sock --reload-token-file %h/.config/hilbert-vault/reload.token
+
+[Install]
+WantedBy=default.target

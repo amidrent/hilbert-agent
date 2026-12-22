@@ -86,6 +86,19 @@ try {
       { cwd: join(root, relay ? "services/hq-relay" : "ops/hilbert/snapshot") },
     );
   }
+  execFileSync(
+    "cc",
+    [
+      "-static",
+      "-O2",
+      "-Wall",
+      "-Werror",
+      "ops/hilbert/sandbox/probe.c",
+      "-o",
+      "bin/hub-ro-probe",
+    ],
+    { cwd: root },
+  );
   const priv = join(root, "private");
   checkout(personal, shas.personal_intel, priv, [
     "bin/sb-mcp.mjs",

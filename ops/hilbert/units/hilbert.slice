@@ -1,0 +1,8 @@
+[Unit]
+Description=Hilbert hub memory envelope
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=960M
+MemoryMax=1088M
+MemorySwapMax=0
