@@ -20,7 +20,7 @@ static int progress(void *arg) {
 }
 static int check(sqlite3 *db, budget *b, const char *sql, const char *expected) {
  // The offline full-image check scans every page (unlike a search).
- b->deadline = millis() + (strcmp(sql,"PRAGMA integrity_check(1)")==0 ? 10000 : 2000);
+ b->deadline = millis() + (strcmp(sql,"PRAGMA integrity_check(1)")==0 ? 45000 : 2000);
  sqlite3_stmt *s = NULL;
  int ok = sqlite3_prepare_v2(db,sql,-1,&s,NULL)==SQLITE_OK;
  if (ok && sqlite3_bind_parameter_count(s))
