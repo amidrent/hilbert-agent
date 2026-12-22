@@ -92,6 +92,26 @@ test("real worker bundle: isolated signing, tamper, ABI/arch, offline install an
     }).trim(),
     process.version,
   );
+  const token = join(temp, "reload.token");
+  writeFileSync(token, "r".repeat(32), { mode: 0o600 });
+  execFileSync(
+    join(current, "bin/node"),
+    [
+      "private/bin/sb-mcp.mjs",
+      "--fts-only",
+      "--project",
+      "shared",
+      "--reload-token-file",
+      token,
+    ],
+    {
+      cwd: current,
+      input: "",
+      stdio: "pipe",
+      timeout: 10000,
+      env: { HOME: temp, XDG_RUNTIME_DIR: temp, SB_PROJECTS: "shared" },
+    },
+  );
   verifyRuntime(current, join(dest, "releases/one"), pin);
   publish({ release_id: "two" });
   install();

@@ -103,20 +103,8 @@ try {
   checkout(personal, shas.personal_intel, priv, [
     "bin/sb-mcp.mjs",
     "lib/fts-readonly",
-    ...[
-      "agent/options",
-      "agent/embed",
-      "agent/rpc",
-      "agent/http",
-      "memory/policy",
-      "memory/rerank",
-      "memory/sanitize",
-      "memory/vectors",
-      "vault/store",
-      "vault/vector-simd",
-      "vault/vector-kernel",
-      "vault/fence",
-    ].map((p) => "src/" + p + ".mjs"),
+    "src/memory/policy.mjs",
+    "src/memory/sanitize.mjs",
   ]);
   const native = join(priv, "lib/fts-readonly");
   execFileSync(
