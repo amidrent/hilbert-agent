@@ -19,7 +19,30 @@ func TestT12Interop(t *testing.T) {
 		}
 	}
 	e := setupWithPeer(t, func(e *env) {
-		cmd := exec.Command(node(), filepath.Join(root, "bin/sb-mcp.mjs"), "--fts-only", "--project", "shared", "--reload-sock", e.s.reloadSock, "--reload-token-file", filepath.Join(e.home, ".config/hilbert-vault/reload.token"))
+		// Resolve the real CLI and modules through a private symlink tree so the
+		// required native binding never lands in the other worktree.
+		overlay := t.TempDir()
+		native := filepath.Join(overlay, "lib/fts-readonly")
+		must(t, os.MkdirAll(native, 0700))
+		for _, name := range []string{"bin", "src"} {
+			must(t, os.Symlink(filepath.Join(root, name), filepath.Join(overlay, name)))
+		}
+		mods, err := filepath.Glob(filepath.Join(root, "lib/fts-readonly/*.mjs"))
+		must(t, err)
+		for _, mod := range mods {
+			must(t, os.Symlink(mod, filepath.Join(native, filepath.Base(mod))))
+		}
+		exe, err := exec.LookPath(node())
+		must(t, err)
+		exe, err = filepath.EvalSymlinks(exe)
+		must(t, err)
+		binding := filepath.Join(native, "peercred.node")
+		cc := exec.Command("cc", "-shared", "-fPIC", "-O2", "-I", filepath.Join(filepath.Dir(exe), "../include/node"), filepath.Join(root, "lib/fts-readonly/peercred.c"), "-o", binding)
+		if out, err := cc.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+		must(t, os.Chmod(binding, 0500))
+		cmd := exec.Command(node(), "--preserve-symlinks-main", "--preserve-symlinks", filepath.Join(overlay, "bin/sb-mcp.mjs"), "--fts-only", "--project", "shared", "--reload-sock", e.s.reloadSock, "--reload-token-file", filepath.Join(e.home, ".config/hilbert-vault/reload.token"))
 		cmd.Env = []string{"HOME=" + e.home, "SB_PROJECTS=shared"}
 		cmd.Stderr = os.Stderr
 		in, err := cmd.StdinPipe()

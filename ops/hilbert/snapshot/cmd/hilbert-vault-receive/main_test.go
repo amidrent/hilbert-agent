@@ -139,6 +139,10 @@ func (m *mock) listen(t *testing.T, s *server) {
 			} else {
 				reply["generation"] = r.Generation
 				reply["sha256"] = r.SHA
+				if r == (p.Ref{}) {
+					reply["generation"] = nil
+					reply["sha256"] = nil
+				}
 			}
 			p.Write(c, reply)
 			c.Close()
