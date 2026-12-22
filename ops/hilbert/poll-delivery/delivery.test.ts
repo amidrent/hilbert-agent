@@ -16,7 +16,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -44,7 +44,7 @@ function fixture(t: TestContext) {
   const socketPath = join(root, "poll/tg.sock"),
     tokenFile = join(root, "bearer");
   const token = randomBytes(32).toString("hex"),
-    botToken = `777001:${randomBytes(20).toString("hex")}`;
+    botToken = `777001:${randomBytes(32).toString("hex")}`;
   writeFileSync(tokenFile, token + "\n", { mode: 0o600 });
   const env = {
     ASSISTANT_DATA_DIR: data,
@@ -128,6 +128,14 @@ function fixture(t: TestContext) {
   };
 }
 
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 const message = { method: "sendMessage", body: { chat_id: 1, text: "test" } };
 
 test("transport precedes credentials, strips undefined fields, forwards signal and applies method budgets", async () => {
@@ -177,6 +185,14 @@ test("tokenless Core: primary webhook, media, outbox HTML/plain/rich/widget, sta
     "loopback_only",
   ])
     assert.equal(receipt.checks[key], true, key);
+  // The isolated CLI runs sendThroughOutbox against a real relay and counts loopback calls.
+  for (const kind of ["rich", "widget"]) {
+    assert.equal(receipt.checks[`no_ambiguous_${kind}_fallback`], true);
+    for (const status of [429, 401, 403]) {
+      const key = `no_${kind}_fallback_${status}`;
+      assert.equal(receipt.checks[key], true, key);
+    }
+  }
   assert.equal(receipt.core_has_bot_token, false);
   assert.equal(receipt.live_outbound_traffic, false);
 });
@@ -256,6 +272,34 @@ test("chat scope re-reads revocations, rejects malformed ids, alternate targets 
   writeFileSync(file, "{");
   for (const id of [1, 2, -3]) assert.equal((await call(id)).status, 403);
   assert.equal(f.calls.length, 4);
+});
+
+test("reply_parameters cannot target a forbidden or malformed chat, including after revocation", async (t) => {
+  const f = fixture(t);
+  let revoke = false;
+  await f.start({
+    isDeliveryAllowed: async () => {
+      if (revoke && (await f.sendJournal.snapshot()).sends.length) {
+        writeFileSync(
+          join(f.data, "hilbert-access.json"),
+          JSON.stringify({ version: 1, guests: {}, groups: {}, revokedGuests: { 2: { revokedAt: "now" } } }),
+        );
+      }
+      return true;
+    },
+  });
+  const reply = (chat_id: unknown) =>
+    f.raw({ ...message, body: { ...message.body, reply_parameters: { message_id: 7, chat_id } } });
+  for (const id of [undefined, "2", -3]) assert.equal((await reply(id)).status, 200);
+  for (const id of [99, null, "01", [], {}, "@other"]) {
+    const result = await reply(id);
+    assert.equal(result.status, 403);
+    assert.equal(JSON.parse(result.body).description, "CHAT_FORBIDDEN");
+  }
+  revoke = true;
+  assert.equal((await reply(2)).status, 403);
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual((await f.sendJournal.snapshot()).sends, []);
 });
 
 test("strict route, method, bearer, request size, JSON and identifier validation before dispatch", async (t) => {
@@ -372,6 +416,111 @@ test("file download validates Telegram paths and enforces 20 MiB on actual strea
   );
   assert.deepEqual(await file(), { tooBig: true });
   assert.ok(emitted > MAX_DELIVERY_FILE_BYTES && emitted < MAX_DELIVERY_FILE_BYTES * 2);
+});
+
+test("Poll rejects a concurrent file before getFile; Core queues files and cancels waiters", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const started = latch();
+  const release = latch();
+  f.reply(async (method) => {
+    if (method === "getFile") {
+      started.resolve();
+      await release.promise;
+      return Response.json({ ok: true, result: { file_path: "docs/local.txt" } });
+    }
+    return new Response(Uint8Array.of(0, 1, 255));
+  });
+  const first = f.client.downloadFile("first");
+  await started.promise;
+  const cancel = new AbortController();
+  const aborted = f.client.downloadFile("cancelled", cancel.signal);
+  const second = createPollDeliveryClient({ socketPath: f.socketPath, tokenFile: f.tokenFile })
+    .downloadFile("second");
+  try {
+    cancel.abort();
+    await assert.rejects(aborted, { name: "AbortError" });
+    const busy = await f.raw({ file_id: "busy" }, DELIVERY_FILE_PATH);
+    assert.equal(busy.status, 503);
+    assert.deepEqual(JSON.parse(busy.body), { ok: false, error_code: 503, description: "download busy" });
+    assert.deepEqual(f.calls.map((c) => c.method), ["getFile"]);
+  } finally {
+    release.resolve();
+  }
+  for (const result of await Promise.all([first, second])) {
+    assert.ok(result && "bytes" in result && result.bytes instanceof ArrayBuffer);
+    assert.deepEqual(new Uint8Array(result.bytes), Uint8Array.of(0, 1, 255));
+  }
+  assert.deepEqual(f.calls.map((c) => c.body.file_id), ["first", undefined, "second", undefined]);
+});
+
+test("Core returns exact declared and chunked bytes without concat or slice and rejects bad lengths", async (t) => {
+  const f = fixture(t);
+  mkdirSync(join(f.root, "poll"), { mode: 0o700 });
+  let length: number | undefined;
+  const server = createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/octet-stream");
+    res.setHeader("connection", "close");
+    if (length !== undefined) res.setHeader("content-length", length);
+    if (length === 0) return res.end();
+    if (length === 2) return res.end(Uint8Array.of(0, 1, 255));
+    res.write(Uint8Array.of(0, 1));
+    setImmediate(() => res.end(Uint8Array.of(255)));
+  });
+  server.listen(f.socketPath);
+  await once(server, "listening");
+  t.after(() => server.close());
+  chmodSync(f.socketPath, 0o600);
+  const concat = t.mock.method(Buffer, "concat");
+  const slice = t.mock.method(ArrayBuffer.prototype, "slice");
+  for (length of [3, undefined, 0]) {
+    const result = await f.client.downloadFile("file");
+    assert.ok(result && "bytes" in result && result.bytes instanceof ArrayBuffer);
+    assert.deepEqual(new Uint8Array(result.bytes), length === 0 ? new Uint8Array() : Uint8Array.of(0, 1, 255));
+  }
+  assert.equal(concat.mock.callCount(), 0);
+  assert.equal(slice.mock.callCount(), 0);
+  for (length of [2, 4, MAX_DELIVERY_FILE_BYTES + 1]) {
+    await assert.rejects(f.client.downloadFile("file"), /TELEGRAM_DELIVERY_UNAVAILABLE/);
+  }
+});
+
+test("raw and URL-encoded credentials split across download chunks are rejected before 200", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const encoded = encodeURIComponent(f.botToken);
+  for (const chunks of [
+    [`${"x".repeat(512)}${f.botToken}`],
+    [encoded.slice(0, -1), encoded.slice(-1)],
+    [f.token.slice(0, 5), f.token.slice(5, 10), f.token.slice(10)],
+  ]) {
+    f.reply((method) => {
+      if (method === "getFile") return Response.json({ ok: true, result: { file_path: "docs/local.txt" } });
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(Buffer.from(chunk));
+            controller.close();
+          },
+        }),
+      );
+    });
+    const result = await f.raw({ file_id: "file" }, DELIVERY_FILE_PATH);
+    assert.equal(result.status, 502);
+    assert.equal(JSON.parse(result.body).description, "invalid download");
+  }
+});
+
+test("non-JSON upstream 200 holds the mutation as uncertain instead of acknowledging it", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.reply(() => new Response("not JSON", { status: 200 }));
+  assert.equal((await f.client.transport(message)).status, 502);
+  const { sends } = await f.sendJournal.snapshot();
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].status, "uncertain");
+  assert.equal(sends[0].error, "invalid upstream JSON");
 });
 
 test("redaction, definitive 4xx vs uncertain 5xx/network/timeout and real handoff barrier", async (t) => {
@@ -522,26 +671,37 @@ for (const exit of [0, 75, 76]) {
   });
 }
 
+test("close uses the remaining drain budget instead of waiting for the full request timeout", async (t) => {
+  const f = fixture(t);
+  const server = await f.start();
+  const started = latch();
+  f.reply(async (_, signal) => {
+    started.resolve();
+    await delay(2_000, null, { signal });
+    return Response.json({ ok: true });
+  });
+  const interrupted = assert.rejects(f.client.transport(message), /TELEGRAM_DELIVERY_UNAVAILABLE/);
+  await started.promise;
+  await server.close(10);
+  await interrupted;
+  assert.equal((await f.sendJournal.snapshot()).sends[0]?.status, "uncertain");
+});
+
 test("close waits for the in-flight journal commit without admitting new requests", async (t) => {
   const f = fixture(t);
   const server = await f.start();
-  let started!: () => void, release!: () => void;
-  const ready = new Promise<void>((resolve) => {
-    started = resolve;
-  });
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const started = latch();
+  const release = latch();
   f.reply(async () => {
-    started();
-    await released;
+    started.resolve();
+    await release.promise;
     return Response.json({ ok: true });
   });
   const sent = f.client.transport(message);
-  await ready;
+  await started.promise;
   const closed = server.close();
   assert.equal(existsSync(f.socketPath), false);
-  release();
+  release.resolve();
   await closed;
   assert.equal((await sent).status, 200);
   assert.deepEqual((await f.sendJournal.snapshot()).sends, []);

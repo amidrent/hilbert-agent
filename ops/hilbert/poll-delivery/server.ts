@@ -103,14 +103,19 @@ async function download(res: ServerResponse, url: string, signal: AbortSignal, s
   // response with no trustworthy Content-Length must be able to return 413.
   const chunks: Uint8Array[] = [];
   let size = 0;
-  const overlap = Math.max(...secrets.map((s) => Buffer.byteLength(s))) - 1;
+  const targets = [...new Set(secrets.filter(Boolean).flatMap((s) => [s, encodeURIComponent(s)]))];
+  const overlap = Math.max(1, ...targets.map((s) => Buffer.byteLength(s))) - 1;
   let tail: Uint8Array = Buffer.alloc(0);
   for await (const chunk of response.body) {
     size += chunk.byteLength;
     if (size > MAX_DELIVERY_FILE_BYTES) return tooBig(res);
-    const window = Buffer.concat([tail, chunk]);
-    if (secrets.some((secret) => window.includes(secret))) return fail(res, 502, "invalid download");
-    tail = window.subarray(Math.max(0, window.length - overlap));
+    // Scan the chunk in place; only copy the small window spanning the boundary.
+    const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const boundary = Buffer.concat([tail, chunk.subarray(0, overlap)]);
+    if (targets.some((target) => bytes.includes(target) || boundary.includes(target)))
+      return fail(res, 502, "invalid download");
+    const end = chunk.length >= overlap ? chunk : boundary;
+    tail = end.subarray(Math.max(0, end.length - overlap));
     chunks.push(chunk);
   }
   res.writeHead(200, {
@@ -131,6 +136,7 @@ export async function startPollDeliveryServer(options: Options) {
   const env = options.env ?? process.env;
   const shutdown = new AbortController();
   let closing = false;
+  let downloading = false;
   async function allowed() {
     try {
       return !closing && (await options.isDeliveryAllowed()) && !closing;
@@ -148,6 +154,18 @@ export async function startPollDeliveryServer(options: Options) {
       req.headersDistinct.authorization?.length !== 1
     )
       return fail(res, 401, "unauthorized");
+    if (!file) return dispatch(req, res, false);
+    // Reserve before the first await, including getFile and the response pipeline.
+    if (downloading) return fail(res, 503, "download busy");
+    downloading = true;
+    try {
+      await dispatch(req, res, true);
+    } finally {
+      downloading = false;
+    }
+  }
+
+  async function dispatch(req: IncomingMessage, res: ServerResponse, file: boolean) {
     if (!(await allowed())) return fail(res, 503, "delivery fenced");
     let input: unknown;
     try {
@@ -173,13 +191,13 @@ export async function startPollDeliveryServer(options: Options) {
     if (method === "answerCallbackQuery" && !validCallbackId(body.callback_query_id))
       return fail(res, 400, "invalid callback_query_id");
     const scoped = CHAT_SCOPED_METHODS.has(method);
-    if (
-      scoped &&
-      ("inline_message_id" in body ||
-        "business_connection_id" in body ||
-        !deliveryChatAllowed(body.chat_id, env))
-    )
-      return fail(res, 403, "CHAT_FORBIDDEN");
+    const reply = body.reply_parameters;
+    const targetsAllowed = () =>
+      !("inline_message_id" in body || "business_connection_id" in body) &&
+      deliveryChatAllowed(body.chat_id, env) &&
+      (reply === undefined ||
+        (record(reply) && (reply.chat_id === undefined || deliveryChatAllowed(reply.chat_id, env))));
+    if (scoped && !targetsAllowed()) return fail(res, 403, "CHAT_FORBIDDEN");
     const payload = JSON.stringify(redactDeliveryJson(await redactTelegramBody(body), secrets));
     if (closing || res.destroyed) return fail(res, 503, "delivery fenced");
     const mutating = method !== "getFile" && method !== "sendChatAction";
@@ -189,7 +207,7 @@ export async function startPollDeliveryServer(options: Options) {
       if (id) await sendJournal.complete(id);
       return fail(res, 503, "delivery fenced");
     }
-    if (scoped && !deliveryChatAllowed(body.chat_id, env)) {
+    if (scoped && !targetsAllowed()) {
       if (id) await sendJournal.complete(id);
       return fail(res, 403, "CHAT_FORBIDDEN");
     }
@@ -210,6 +228,10 @@ export async function startPollDeliveryServer(options: Options) {
       try {
         result = JSON.parse(raw);
       } catch {
+        if (upstream.ok) {
+          if (id) await sendJournal.uncertain(id, "invalid upstream JSON");
+          return fail(res, 502, "invalid Telegram response");
+        }
         result = { ok: false, description: raw || "invalid Telegram response" };
       }
       if (id) {
@@ -267,7 +289,7 @@ export async function startPollDeliveryServer(options: Options) {
     throw error;
   }
 
-  async function drain() {
+  async function drain(drainMs = options.drainMs ?? 32_000) {
     closing = true;
     const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
     const current = lstatSync(socketPath, { throwIfNoEntry: false });
@@ -276,7 +298,7 @@ export async function startPollDeliveryServer(options: Options) {
     await Promise.race([
       Promise.all([stopped, ...pending]),
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, options.drainMs ?? 32_000);
+        timer = setTimeout(resolve, drainMs);
       }),
     ]);
     clearTimeout(timer);
@@ -284,5 +306,5 @@ export async function startPollDeliveryServer(options: Options) {
     server.closeAllConnections();
   }
   let closed: Promise<void> | undefined;
-  return { close: () => (closed ??= drain()) };
+  return { close: (drainMs?: number) => (closed ??= drain(drainMs)) };
 }

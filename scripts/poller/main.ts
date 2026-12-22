@@ -903,7 +903,9 @@ export async function main({
   const processLease = await acquireProcessLockImpl();
   const socketPath = process.env.HILBERT_TELEGRAM_DELIVERY_SOCKET;
   let sendJournal: TelegramSendJournal | undefined;
-  let pollDeliveryServer: { close(): Promise<void> } | undefined;
+  let pollDeliveryServer: { close(drainMs: number): Promise<void> } | undefined;
+  let freezeRequestedAt: number | undefined;
+  freeze.onRequest(() => { freezeRequestedAt = performance.now(); });
   const removeFreezeSignals = fenceEnabled ? installFreezeSignalHandlers(freeze) : null;
   let failed = false;
   try {
@@ -947,7 +949,10 @@ export async function main({
     throw error;
   } finally {
     try {
-      await pollDeliveryServer?.close();
+      // TimeoutStopSec=45s includes loop shutdown. Reserve time for journal and lease cleanup.
+      const elapsed = freezeRequestedAt === undefined ? 0 : performance.now() - freezeRequestedAt;
+      const drainMs = Math.max(1_000, Math.min(32_000, 38_000 - elapsed));
+      await pollDeliveryServer?.close(drainMs);
       const uncertain = await sendJournal?.flushPendingAsUncertain(
         freeze.isFrozen() ? "poll freeze drain" : "poll exit",
       );
@@ -1003,7 +1008,9 @@ async function runPollLoops(
       "refusing first-run backlog drop under TELEGRAM_MIGRATION_NO_DROP/HILBERT_POLL_FENCE",
     );
   }
+  if (fenceEnabled && freeze.isFrozen()) return;
   await deleteWebhookOrThrow(firstRun);
+  if (fenceEnabled && freeze.isFrozen()) return;
   await registerBotCommands();
 
   if (firstRun) {

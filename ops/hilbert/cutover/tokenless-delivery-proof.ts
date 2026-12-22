@@ -65,6 +65,7 @@ async function prove(root: string) {
   check("core_token_absent", !coreHasToken());
   const calls: string[] = [];
   let external = 0;
+  let refusalStatus = 0;
   const fake = createServer(async (req, res) => {
     const url = req.url ?? "";
     if (url === `/file/bot${botToken}/docs/local.txt`) {
@@ -77,6 +78,10 @@ async function prove(root: string) {
     calls.push(method);
     const body = JSON.parse(await text(req));
     if (body.text === "disconnect") return req.socket.destroy();
+    if (refusalStatus && (method === "sendRichMessage" || method === "sendWidget")) {
+      res.statusCode = refusalStatus;
+      return res.end(JSON.stringify({ ok: false, description: "fixture refusal" }));
+    }
     if (body.text === "reject" || body.text === "uncertain") {
       res.statusCode = body.text === "reject" ? 400 : 500;
       return res.end(JSON.stringify({ ok: false, description: `fixture ${botToken}`, nested: [bearer] }));
@@ -113,6 +118,7 @@ async function prove(root: string) {
     const { writeConflictLatch } = await import("../poll-fence/latch.ts");
     const { createTelegramChannel, outboxTransport, statusTransport } =
       await import("../../../agent/channels/telegram.ts");
+    const { sendThroughOutbox } = await import("../../../agent/lib/outbox.ts");
     const { setTelegramReaction } = await import("../../../agent/lib/telegram-reactions.ts");
     const { closeTelegramAcceptedTyping } = await import("../../../agent/lib/telegram-draft.ts");
     const { addTelegramQueueReceipt, TELEGRAM_ACCEPTANCE_ROUTE } =
@@ -302,6 +308,34 @@ async function prove(root: string) {
       (await send("disconnect")).status === 502 &&
         (await sendJournal.snapshot()).sends[1]?.status === "uncertain",
     );
+    // Include a second part: a stop must suppress both fallback and the rest of the reply.
+    const widget = "```tg-widget caption\n<div>test</div>\n```";
+    for (const [kind, method, message] of [
+      ["rich", "sendRichMessage", `isolated rich\n${widget}`],
+      ["widget", "sendWidget", `${widget}\ntrailing text`],
+    ]) {
+      for (const code of [500, 429, 401, 403]) {
+        refusalStatus = code;
+        const start = calls.length;
+        const held = (await sendJournal.snapshot()).sends.length;
+        const result = await sendThroughOutbox(message, outboxTransport(tg, "auto"), {
+          alwaysRich: kind === "rich",
+        });
+        const sends = (await sendJournal.snapshot()).sends;
+        check(
+          code === 500 ? `no_ambiguous_${kind}_fallback` : `no_${kind}_fallback_${code}`,
+          !result.ok &&
+            result.delivered === 0 &&
+            result.error.includes(`${method} ${code}`) &&
+            calls.length === start + 1 &&
+            calls[start] === method &&
+            (code === 500
+              ? sends.length === held + 1 && sends[held].status === "uncertain"
+              : sends.length === held),
+        );
+      }
+    }
+    refusalStatus = 0;
     const before = calls.length;
     for (const method of [
       "getUpdates",

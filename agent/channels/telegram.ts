@@ -150,6 +150,10 @@ import {
 // Токен (TELEGRAM_BOT_TOKEN) и секрет вебхука (TELEGRAM_WEBHOOK_SECRET_TOKEN)
 // читаются из окружения автоматически.
 
+function stopRelayedSend(status: number): boolean {
+  return status >= 500 || status === 429 || status === 401 || status === 403;
+}
+
 /**
  * Creates an Outbox transport that delivers a Telegram reply through Eve.
  *
@@ -157,10 +161,6 @@ import {
  * records delivery failures, and preserves the requested quiet-delivery mode.
  */
 // Что и в каком виде отдавать, решает шов (agent/lib/outbox.ts).
-// stop канал не выставляет намеренно: ответ в диалоге короткий, и упавший кусок
-// не повод молчать остальными. Обрыв хвоста — про ночные отчёты, не про разговор.
-// При TELEGRAM_RICH_REPLIES=never ключа sendRich в транспорте нет вовсе, и шов
-// (agent/lib/outbox.ts) сам уходит HTML-путём.
 export function outboxTransport(
   tg: Pick<TelegramHandle, "chatId" | "messageThreadId" | "request" | "post">,
   richReplies: RichReplies,
@@ -170,12 +170,17 @@ export function outboxTransport(
 ): OutboxTransport {
   const relayed = botToken === "" || process.env.HILBERT_HUB_MODE === "1" ||
     Boolean(process.env.HILBERT_TELEGRAM_DELIVERY_SOCKET);
-  // A rich send may already have reached Telegram. Don't let the outbox
-  // convert an ambiguous delivery into a second send through its HTML path.
-  let uncertainRich = false;
+  // Outbox enters its HTML path on any rich failure, even a stop ack.
+  // Carry the terminal failure across that boundary without a second send.
+  let richStop: OutboxAck | undefined;
+  function richFailure(error: string, stop: boolean): OutboxAck {
+    const ack: OutboxAck = { ok: false, error, retryPlain: false, ...(stop ? { stop } : {}) };
+    richStop = stop ? ack : undefined;
+    return ack;
+  }
   const transport: OutboxTransport = {
     async sendHtml(html, opts) {
-      if (uncertainRich) return { ok: false, error: "delivery uncertain", retryPlain: false, stop: true };
+      if (richStop) return richStop;
       try {
         // eve's TelegramMessageBody type omits parse_mode, но рантайм
         // (normalizeTelegramMessageBody) спредит тело прямо в sendMessage —
@@ -219,8 +224,8 @@ export function outboxTransport(
     },
   };
   // Rich message (sendRichMessage, Bot API 10.1): таблицы/таск-листы/<details>/формулы/
-  // кнопки рендерятся нативно — HTML-путь так не умеет. Любая ошибка (старый Bot API,
-  // парс, лимит 32768, RICH_MESSAGE_*) уводит шов в HTML-путь, то есть в поведение до
+  // кнопки рендерятся нативно — HTML-путь так не умеет. Ошибки разметки (парс,
+  // лимит 32768, RICH_MESSAGE_*) уводят шов в HTML-путь, то есть в поведение до
   // rich. request() = raw Bot API call, транспорт JSON, поэтому rich_message шлём объектом.
   const sendRich = async (markdown: string): Promise<OutboxAck> => {
     try {
@@ -233,23 +238,19 @@ export function outboxTransport(
         ...(silent ? { disable_notification: true } : {}),
       });
       if (res.ok) return { ok: true };
-      uncertainRich = relayed && res.status >= 500;
+      const stop = relayed && stopRelayedSend(res.status);
       console.error(
-        "[telegram] sendRichMessage отвергнут, фолбэк HTML:",
+        "[telegram] sendRichMessage отвергнут:",
         res.status,
         JSON.stringify(res.body).slice(0, 300),
       );
       const reason = (res.body as { description?: unknown } | null)
         ?.description;
-      return {
-        ok: false,
-        error: `sendRichMessage ${res.status}${typeof reason === "string" ? `: ${reason}` : ""}`,
-        retryPlain: false,
-      };
+      const error = `sendRichMessage ${res.status}${typeof reason === "string" ? `: ${reason}` : ""}`;
+      return richFailure(error, stop);
     } catch (err) {
-      uncertainRich = relayed;
       console.error("[telegram] sendRichMessage failed:", err);
-      return { ok: false, error: String(err), retryPlain: false };
+      return richFailure(String(err), relayed);
     }
   };
   // TELEGRAM_RICH_REPLIES=never держит таблицы и прочее на HTML-пути, но кнопка живёт
@@ -402,7 +403,7 @@ async function sendWidget(
     const reason =
       typeof body?.description === "string" ? `: ${body.description}` : "";
     console.error(
-      "[telegram] sendWidget отвергнут, шлю подпись:",
+      "[telegram] sendWidget отвергнут:",
       res.status,
       reason,
     );
@@ -410,12 +411,12 @@ async function sendWidget(
       ok: false,
       error: `sendWidget ${res.status}${reason}`,
       retryPlain: false,
-      stop: !token && res.status >= 500,
+      stop: !token && stopRelayedSend(res.status),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const text = token ? message.replaceAll(token, "***") : message;
-    console.error("[telegram] sendWidget упал, шлю подпись:", text);
+    console.error("[telegram] sendWidget упал:", text);
     return { ok: false, error: `sendWidget: ${text}`, retryPlain: false, stop: !token };
   }
 }
