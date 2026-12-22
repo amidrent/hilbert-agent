@@ -61,6 +61,8 @@ def run(action, root, bundle, lock):
         index.write_text(json.dumps(files, sort_keys=True, separators=(',', ':')))
         with tarfile.open(tar, 'x', dereference=False) as archive:
             for name in files:
+                # npm native packages may hardlink identical binaries. Ship independent bytes.
+                archive.inodes.clear()
                 archive.add(root / name, name, recursive=False)
         return
     expected = json.loads(index.read_text())
