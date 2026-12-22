@@ -88,7 +88,7 @@ func (m *mock) listen(t *testing.T, s *server) {
 				return
 			}
 			var q request
-			if p.Read(c, &q) != nil || q.Token != s.reloadToken || !q.Ref.Valid() {
+			if p.Read(c, &q) != nil || q.Token != s.reloadToken || (q.Op != "STATUS" && !q.Ref.Valid()) || (q.Op == "STATUS" && (q.SHA != "" || q.Generation != "")) {
 				t.Error("bad IPC request")
 				c.Close()
 				continue
@@ -112,11 +112,35 @@ func (m *mock) listen(t *testing.T, s *server) {
 			if m.fail == q.Op {
 				status = "ERROR"
 			}
+			j, _ := s.readJournal()
+			r := q.Ref
+			if q.Op == "REVERT" {
+				r = j.Active
+			}
+			if q.Op == "STATUS" {
+				r = j.Active
+				if j.Pending.Valid() {
+					r = j.Pending
+				}
+				if m.fail == "COMMIT" {
+					status = "ACTIVE"
+				}
+			}
 			if m.wrong == q.Op {
-				q.SHA = strings.Repeat("a", 64)
+				r.SHA = strings.Repeat("a", 64)
 			}
 			m.Unlock()
-			p.Write(c, p.Reply{Ref: q.Ref, Status: status})
+			reply := map[string]any{"ok": status != "ERROR", "id": q.ID, "status": status}
+			if q.Op == "STATUS" {
+				reply["status"] = "OK"
+				reply["journal_state"] = status
+				reply["active"] = image(r)
+				reply["staged"] = nil
+			} else {
+				reply["generation"] = r.Generation
+				reply["sha256"] = r.SHA
+			}
+			p.Write(c, reply)
 			c.Close()
 		}
 	}()
@@ -131,7 +155,8 @@ type env struct {
 	m              mock
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T) *env { return setupWithPeer(t, func(e *env) { e.m.listen(t, e.s) }) }
+func setupWithPeer(t *testing.T, start func(*env)) *env {
 	t.Helper()
 	home := t.TempDir()
 	cfg := filepath.Join(home, ".config/hilbert-vault")
@@ -170,7 +195,7 @@ func setup(t *testing.T) *env {
 	s.memory = newMonitor(e.cg)
 	s.memory.pause = time.Millisecond
 	e.m.status = "COMMITTED"
-	e.m.listen(t, s)
+	start(e)
 	l, err := s.listen(e.sock)
 	must(t, err)
 	st, err := os.Lstat(e.sock)
@@ -263,7 +288,12 @@ func TestTransferAndReload(t *testing.T) {
 		e.send(t, next, e.data, "RELOAD")
 		e.current(t, e.u.Ref())
 		ops := []string{"PREPARE", "ACTIVATE", "COMMIT"}
-		e.m.check(t, append(ops[:slices.Index(ops, op)+1], "REVERT")...)
+		if op == "COMMIT" {
+			ops = append(ops, "STATUS")
+			e.m.check(t, append(ops, "REVERT")...)
+		} else {
+			e.m.check(t, append(ops[:slices.Index(ops, op)+1], "REVERT")...)
+		}
 	}
 	e.m.set("", "ACTIVATE", "COMMITTED")
 	e.send(t, next, e.data, "RELOAD")
