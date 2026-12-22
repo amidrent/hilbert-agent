@@ -27,6 +27,7 @@ import {
   BOTS,
   DATA_DIR,
   ENV_PATH,
+  HOST,
   ROUTE,
   SECRET,
   TOKEN,
@@ -34,7 +35,29 @@ import {
   log,
   sleep,
 } from "./config.ts";
-import { tg, reply } from "./transport.ts";
+import { setTelegramSendJournal, tg, reply } from "./transport.ts";
+import { processFencedPollBatch } from "./fenced-batch.ts";
+import {
+  assertPrimaryPollOwnership,
+  createFreezeController,
+  FENCED_IDLE_POLL_SECONDS,
+  FENCED_POLL_HTTP_TIMEOUT_MS,
+  installFreezeSignalHandlers,
+  isPollFenceEnabled,
+  migrationDropForbidden,
+  pollDurableInboxFile,
+  pollPendingSendsFile,
+  recordTelegramConflictLatch,
+  redactPollDiagnostic,
+  type PollFenceContext,
+} from "./poll-fence-runtime.ts";
+import { isTelegramConflictPayload } from "../../ops/hilbert/poll-fence/latch.ts";
+import { probeCoreReadiness } from "../../ops/hilbert/poll-fence/readiness.ts";
+import { TelegramSendJournal } from "../../ops/hilbert/poll-fence/pending-sends.ts";
+import {
+  PollFenceFailure,
+  pollFailureExitCode,
+} from "../../ops/hilbert/poll-fence/errors.ts";
 import { noteDroppedBridgeTasks, scheduleBridgeTask } from "./background.ts";
 import { fastForwardOffset, loadOffset, saveOffset } from "./offset.ts";
 import {
@@ -393,6 +416,11 @@ async function deleteWebhookOrThrow(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<void> {
+  if (dropPendingUpdates && migrationDropForbidden(process.env)) {
+    throw new Error(
+      "deleteWebhook with drop_pending_updates is forbidden by migration/fence policy",
+    );
+  }
   const call = tgImpl ?? tg;
   const response = (await call(
     "deleteWebhook",
@@ -426,7 +454,7 @@ export type BotPollLoopOptions = {
   readonly tgImpl?: (
     method: string,
     body: unknown,
-    options?: { timeoutMs?: number; token?: string },
+    options?: { timeoutMs?: number; token?: string; signal?: AbortSignal },
   ) => Promise<unknown>;
   readonly pollTimeoutSeconds?: () => number;
   readonly processUpdateImpl?: (
@@ -444,6 +472,9 @@ export type BotPollLoopOptions = {
   /** Lazy per-bot startup for colleagues: runs only after the option is enabled, never while it is off. */
   readonly initializeOffsetImpl?: () => Promise<number>;
   readonly shouldContinue?: () => boolean;
+  readonly freezeSignal?: AbortSignal;
+  readonly isFrozen?: () => boolean;
+  readonly readinessAlreadyChecked?: boolean;
   readonly logImpl?: (...args: unknown[]) => void;
 };
 
@@ -455,6 +486,12 @@ export const IDLE_POLL_SECONDS = 20;
  * network path stalls mid-poll.
  */
 export function pollHttpTimeoutMs(pollSeconds: number): number {
+  if (isPollFenceEnabled(process.env)) {
+    return Math.max(
+      FENCED_POLL_HTTP_TIMEOUT_MS,
+      pollSeconds > 1 ? (pollSeconds + 10) * 1_000 : 10_000,
+    );
+  }
   return pollSeconds > 1 ? (pollSeconds + 5) * 1_000 : 10_000;
 }
 
@@ -477,7 +514,8 @@ export async function runBotPollLoop({
   intakeFile,
   assertLease,
   tgImpl = tg,
-  pollTimeoutSeconds = () => IDLE_POLL_SECONDS,
+  pollTimeoutSeconds = () =>
+    isPollFenceEnabled(process.env) ? FENCED_IDLE_POLL_SECONDS : IDLE_POLL_SECONDS,
   processUpdateImpl,
   handleControlImpl = handleControl,
   saveOffsetImpl,
@@ -490,8 +528,16 @@ export async function runBotPollLoop({
   colleagueCompleteImpl,
   initializeOffsetImpl,
   shouldContinue = () => true,
+  freezeSignal,
+  isFrozen,
+  readinessAlreadyChecked = false,
   logImpl = log,
 }: BotPollLoopOptions): Promise<{ offset: number }> {
+  const fenceEnabled = isPollFenceEnabled(process.env);
+  const frozen = () =>
+    isFrozen?.() === true || freezeSignal?.aborted === true;
+  let fenceContext: PollFenceContext | null = null;
+  let coreReadinessChecked = readinessAlreadyChecked;
   const colleagueComplete =
     colleagueCompleteImpl ??
     (() =>
@@ -525,7 +571,7 @@ export async function runBotPollLoop({
   let consecutiveConflicts = 0;
   let consecutiveNetworkErrors = 0;
 
-  while (shouldContinue()) {
+  while (shouldContinue() && !frozen()) {
     assertLease();
     if (!bot.isPrimary && (!colleaguesEnabledImpl() || !colleagueComplete())) {
       await sleepImpl(3000);
@@ -553,7 +599,36 @@ export async function runBotPollLoop({
       // initialization was in flight; the gate is checked again before the first poll.
       if (!bot.isPrimary && !colleaguesEnabledImpl()) continue;
     }
-    const pollSeconds = pollTimeoutSeconds();
+    if (frozen()) break;
+    if (fenceEnabled && bot.isPrimary) {
+      fenceContext = await assertPrimaryPollOwnership({
+        botToken: bot.token,
+        dataDir: DATA_DIR,
+        env: process.env,
+        logImpl,
+      });
+      if (!coreReadinessChecked) {
+        try {
+          await probeCoreReadiness({ host: HOST, env: process.env });
+        } catch (error) {
+          logImpl(
+            `[${label}] core readiness failed:`,
+            redactPollDiagnostic(
+              error instanceof Error ? error.message : String(error),
+            ),
+          );
+          throw error;
+        }
+        coreReadinessChecked = true;
+      }
+      if (frozen()) break;
+    }
+    const requestedPollSeconds = pollTimeoutSeconds();
+    const pollSeconds =
+      fenceEnabled &&
+      requestedPollSeconds === IDLE_POLL_SECONDS
+        ? FENCED_IDLE_POLL_SECONDS
+        : requestedPollSeconds;
     let data: TelegramResponse;
     try {
       data = (await tgImpl(
@@ -568,10 +643,36 @@ export async function runBotPollLoop({
         {
           timeoutMs: pollHttpTimeoutMs(pollSeconds),
           token: bot.token,
+          ...(freezeSignal ? { signal: freezeSignal } : {}),
         },
       )) as TelegramResponse;
       consecutiveNetworkErrors = 0;
     } catch (error) {
+      if (fenceEnabled && isTelegramConflictPayload(error)) {
+        const reason = redactPollDiagnostic(
+          errorMessage(error) ?? "Telegram getUpdates conflict",
+          [bot.token],
+        );
+        await recordTelegramConflictLatch({
+          context: fenceContext,
+          botToken: bot.token,
+          dataDir: DATA_DIR,
+          reason,
+          logImpl,
+        });
+        if (onConflictAlert) {
+          try {
+            await onConflictAlert(bot);
+          } catch (alertError) {
+            logImpl(
+              `[${label}] getUpdates conflict alert:`,
+              redactBotLogText(errorMessage(alertError), bot),
+            );
+          }
+        }
+        throw new PollFenceFailure("telegram_conflict", reason, 75);
+      }
+      if (frozen()) break;
       logImpl(
         `[${label}] getUpdates network:`,
         redactBotLogText(errorMessage(error), bot),
@@ -582,6 +683,30 @@ export async function runBotPollLoop({
       continue;
     }
     if (!data.ok) {
+      if (fenceEnabled && isTelegramConflictPayload(data)) {
+        const reason = redactPollDiagnostic(
+          data.description ?? "Telegram getUpdates conflict",
+          [bot.token],
+        );
+        await recordTelegramConflictLatch({
+          context: fenceContext,
+          botToken: bot.token,
+          dataDir: DATA_DIR,
+          reason,
+          logImpl,
+        });
+        if (onConflictAlert) {
+          try {
+            await onConflictAlert(bot);
+          } catch (alertError) {
+            logImpl(
+              `[${label}] getUpdates conflict alert:`,
+              redactBotLogText(errorMessage(alertError), bot),
+            );
+          }
+        }
+        throw new PollFenceFailure("telegram_conflict", reason, 75);
+      }
       logImpl(
         `[${label}] getUpdates:`,
         redactBotLogText(data.description, bot),
@@ -628,7 +753,39 @@ export async function runBotPollLoop({
         `[${label}] getUpdates: invalid result`,
         JSON.stringify(invalidTelegramUpdatesDiagnostic(data.result)),
       );
+      if (frozen()) break;
       await sleepImpl(3000);
+      continue;
+    }
+    if (fenceEnabled && bot.isPrimary) {
+      const fencedProcessUpdate = processUpdateImpl
+        ? (update: TelegramQueueUpdate, currentOffset: number) =>
+            processUpdateImpl(update, currentOffset)
+        : (update: TelegramQueueUpdate, currentOffset: number) => {
+            const tagged = tagUpdateWithBot(update, bot);
+            return processTelegramUpdate(tagged, currentOffset, {
+              handleControlImpl: handleControlImpl,
+              admitImpl: (candidate) =>
+                admitTelegramUpdate(candidate, { bot, colleaguesEnabledImpl }),
+              saveOffsetImpl: () => Promise.resolve(),
+              logImpl,
+            });
+          };
+      const batch = await processFencedPollBatch({
+        botId: fenceContext!.botId,
+        items,
+        offset,
+        inboxFile: pollDurableInboxFile(DATA_DIR),
+        saveOffsetImpl: persistOffset,
+        processUpdate: async (update, currentOffset) => {
+          const result = await fencedProcessUpdate(update, currentOffset);
+          return { ingressBlocked: result.ingressBlocked };
+        },
+      });
+      offset = batch.offset;
+      onUpdates?.();
+      if (frozen()) break;
+      if (batch.ingressBlocked) await sleepImpl(3000);
       continue;
     }
     if (items.length === 0) continue;
@@ -720,7 +877,11 @@ const configuredCollectQuietMs =
 const turnsRunning = () =>
   listChatStatuses().some(({ status }) => chatHeld(chatState(status)));
 const pollTimeout = (queued: number, collected: number) =>
-  queued > 0 || collected > 0 || turnsRunning() ? 1 : IDLE_POLL_SECONDS;
+  queued > 0 || collected > 0 || turnsRunning()
+    ? 1
+    : isPollFenceEnabled(process.env)
+      ? FENCED_IDLE_POLL_SECONDS
+      : IDLE_POLL_SECONDS;
 
 export async function main({
   acquireProcessLockImpl = acquireTelegramProcessLock,
@@ -734,10 +895,43 @@ export async function main({
     throw new Error(
       "no TELEGRAM_WEBHOOK_SECRET_TOKEN — the channel won't accept updates",
     );
+  const fenceEnabled = isPollFenceEnabled(process.env);
+  const freeze = createFreezeController();
   // The kernel-held lease is the first startup side effect. Reconciliation below
   // can call Bot API, so no weaker in-process flag can guard this boundary.
   const processLease = await acquireProcessLockImpl();
   const startup = await prepareTelegramStartup(processLease);
+  let fenceContext: PollFenceContext | null = null;
+  let sendJournal: TelegramSendJournal | null = null;
+  if (fenceEnabled) {
+    fenceContext = await assertPrimaryPollOwnership({
+      botToken: TOKEN,
+      dataDir: DATA_DIR,
+      env: process.env,
+      logImpl: log,
+    });
+    if (startup.offset === null) {
+      throw new Error(
+        "HILBERT_POLL_FENCE=1 requires a durable migrated telegram-offset.json; refusing to drop pending updates",
+      );
+    }
+    try {
+      await probeCoreReadiness({ host: HOST, env: process.env });
+    } catch (error) {
+      log(
+        "[poll-fence] core readiness failed:",
+        redactPollDiagnostic(
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+      throw error;
+    }
+    log(
+      `[poll-fence] ownership verified bot=${fenceContext?.botId} host=${fenceContext?.hostId} generation=${fenceContext?.generation}`,
+    );
+    sendJournal = new TelegramSendJournal(pollPendingSendsFile(DATA_DIR));
+    setTelegramSendJournal(sendJournal);
+  }
   log(`telegram-poll start → messages ${ACCEPTANCE_ROUTE}; callbacks ${ROUTE}`);
   await removeStaleUpdateJobs();
   // The update that restarted this bridge left its final screen to us: its own
@@ -764,6 +958,11 @@ export async function main({
   // so old messages don't replay in a batch → parallel sessions on one chat (HookConflict).
   // On subsequent starts we do NOT drop the backlog (don't lose messages that arrived while the bridge was down).
   const firstRun = startup.firstRun;
+  if (firstRun && migrationDropForbidden(process.env)) {
+    throw new Error(
+      "refusing first-run backlog drop under TELEGRAM_MIGRATION_NO_DROP/HILBERT_POLL_FENCE",
+    );
+  }
   await deleteWebhookOrThrow(firstRun);
   await registerBotCommands();
 
@@ -785,6 +984,11 @@ export async function main({
   const bots = initialBots.length > 0 ? initialBots : BOTS;
   const primaryBot = bots[0];
   const wakeSignal = createWakeSignal();
+  const removeFreezeSignals = fenceEnabled
+    ? installFreezeSignalHandlers(freeze)
+    : null;
+  const detachFreezeWake = freeze.onRequest(() => wakeSignal.wake());
+  const activeLoops = new Set<Promise<void>>();
   const fatalBotState: { error: Error | null } = { error: null };
   const activeColleagueTokens = new Map<string, string>();
   let latestPendingInboxCount = 0;
@@ -801,12 +1005,15 @@ export async function main({
     const conflictKey = bot.isPrimary
       ? "getupdates-conflict"
       : `getupdates-conflict:${bot.botId}`;
-    void runBotPollLoop({
+    const loopPromise = runBotPollLoop({
       bot,
       initialOffset: initialBotOffset,
       initializeOffsetImpl: initializeOffset,
       handleControlImpl: primaryControlImpl,
       shouldContinue,
+      freezeSignal: fenceEnabled ? freeze.signal : undefined,
+      isFrozen: fenceEnabled ? () => freeze.isFrozen() : undefined,
+      readinessAlreadyChecked: fenceEnabled,
       pollTimeoutSeconds: () =>
         pollTimeout(latestPendingQueueCount, latestPendingInboxCount),
       assertLease: () => assertTelegramProcessLease(processLease),
@@ -832,11 +1039,15 @@ export async function main({
         return outcome === "sent";
       },
       alertResolvedImpl: () => alertResolved(DATA_DIR, conflictKey),
-    }).catch((error: unknown) => {
-      fatalBotState.error =
-        error instanceof Error ? error : new Error(String(error));
-      wakeSignal.wake();
-    });
+    })
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        fatalBotState.error =
+          error instanceof Error ? error : new Error(String(error));
+        wakeSignal.wake();
+      });
+    activeLoops.add(loopPromise);
+    void loopPromise.finally(() => activeLoops.delete(loopPromise));
   };
 
   const ensureColleaguePollLoop = (colleague: TelegramBotConfig) => {
@@ -864,6 +1075,22 @@ export async function main({
           })),
     });
 
+  if (fenceEnabled && fenceContext !== null) {
+    const recovered = await processFencedPollBatch({
+      botId: fenceContext.botId,
+      items: [],
+      offset,
+      inboxFile: pollDurableInboxFile(DATA_DIR),
+      saveOffsetImpl: (nextOffset) => saveOffset(nextOffset),
+      processUpdate: (update, currentOffset) =>
+        processTelegramUpdate(update, currentOffset, {
+          handleControlImpl: primaryControl,
+          saveOffsetImpl: () => Promise.resolve(),
+        }),
+    });
+    offset = recovered.offset;
+  }
+
   const startupColleagues = selectStartupColleagueBots(bots);
   for (const colleague of startupColleagues) {
     ensureColleaguePollLoop(colleague);
@@ -888,11 +1115,38 @@ export async function main({
     );
   }
 
+  const alertPrimaryConflict = async () => {
+    try {
+      await alertOnce(
+        DATA_DIR,
+        "getupdates-conflict",
+        "telegram getUpdates conflict",
+        async () => {
+          const chat = notificationChat();
+          if (!chat) return false;
+          const res = (await tg("sendMessage", {
+            chat_id: chat,
+            text: tr(
+              "Receiving messages has stopped: another bot instance is holding this token. Stop the other instance.",
+              "Приём сообщений остановлен: другой инстанс бота держит этот токен — останови его.",
+            ),
+          })) as TelegramResponse;
+          return Boolean(res.ok);
+        },
+      );
+    } catch (error) {
+      log(
+        "getUpdates conflict alert:",
+        redactBotLogText(errorMessage(error), primaryBot),
+      );
+    }
+  };
   let consecutiveConflicts = 0;
   let consecutiveNetworkErrors = 0;
   for (;;) {
     assertTelegramProcessLease(processLease);
     if (fatalBotState.error !== null) throw fatalBotState.error;
+    if (freeze.isFrozen()) break;
     // One batch per idle chat/topic per pass. While any queue remains, use a short
     // Telegram long-poll so terminal/stale run-status changes trigger drain quickly.
     scheduleResetIntentReconciliation();
@@ -931,12 +1185,14 @@ export async function main({
     scheduleBridgeTask("colleague-avatars", async () => {
       await reconcilePendingColleagueAvatars();
     });
+    if (freeze.isFrozen()) break;
     const pendingInboxCount = await promoteReadyInbox({
       collectorOptions: { quietMs: configuredCollectQuietMs },
     });
     const pendingQueueCount = await drainReadyQueueHeads();
     latestPendingInboxCount = pendingInboxCount;
     latestPendingQueueCount = pendingQueueCount;
+    if (freeze.isFrozen()) break;
     const pollSeconds = pollTimeout(pendingQueueCount, pendingInboxCount);
     if (!primaryLoopLaunched && activeColleagueTokens.size > 0) {
       primaryLoopLaunched = true;
@@ -945,6 +1201,15 @@ export async function main({
     if (primaryLoopLaunched) {
       await wakeSignal.wait(pollSeconds * 1_000);
       continue;
+    }
+    if (fenceEnabled) {
+      fenceContext = await assertPrimaryPollOwnership({
+        botToken: TOKEN,
+        dataDir: DATA_DIR,
+        env: process.env,
+        logImpl: log,
+      });
+      if (freeze.isFrozen()) break;
     }
     let data: TelegramResponse;
     try {
@@ -955,10 +1220,29 @@ export async function main({
           timeout: pollSeconds,
           allowed_updates: PRIMARY_ALLOWED_UPDATES,
         },
-        { timeoutMs: pollHttpTimeoutMs(pollSeconds) },
+        {
+          timeoutMs: pollHttpTimeoutMs(pollSeconds),
+          ...(fenceEnabled ? { signal: freeze.signal } : {}),
+        },
       )) as TelegramResponse;
       consecutiveNetworkErrors = 0;
     } catch (error) {
+      if (fenceEnabled && isTelegramConflictPayload(error)) {
+        const reason = redactPollDiagnostic(
+          errorMessage(error) ?? "Telegram getUpdates conflict",
+          [TOKEN],
+        );
+        await recordTelegramConflictLatch({
+          context: fenceContext,
+          botToken: TOKEN,
+          dataDir: DATA_DIR,
+          reason,
+          logImpl: log,
+        });
+        await alertPrimaryConflict();
+        throw new PollFenceFailure("telegram_conflict", reason, 75);
+      }
+      if (freeze.isFrozen()) break;
       log(
         "getUpdates network:",
         redactBotLogText(errorMessage(error), primaryBot),
@@ -969,6 +1253,21 @@ export async function main({
       continue;
     }
     if (!data.ok) {
+      if (fenceEnabled && isTelegramConflictPayload(data)) {
+        const reason = redactPollDiagnostic(
+          data.description ?? "Telegram getUpdates conflict",
+          [TOKEN],
+        );
+        await recordTelegramConflictLatch({
+          context: fenceContext,
+          botToken: TOKEN,
+          dataDir: DATA_DIR,
+          reason,
+          logImpl: log,
+        });
+        await alertPrimaryConflict();
+        throw new PollFenceFailure("telegram_conflict", reason, 75);
+      }
       log("getUpdates:", redactBotLogText(data.description, primaryBot));
       // 409/conflict — a webhook is left somewhere; remove it and try again.
       if (/409|conflict|webhook/i.test(String(data.description || ""))) {
@@ -1018,7 +1317,26 @@ export async function main({
         "getUpdates: invalid result",
         JSON.stringify(invalidTelegramUpdatesDiagnostic(data.result)),
       );
+      if (freeze.isFrozen()) break;
       await sleep(3000);
+      continue;
+    }
+    if (fenceEnabled && fenceContext !== null) {
+      const batch = await processFencedPollBatch({
+        botId: fenceContext.botId,
+        items,
+        offset,
+        inboxFile: pollDurableInboxFile(DATA_DIR),
+        saveOffsetImpl: (nextOffset) => saveOffset(nextOffset),
+        processUpdate: (update, currentOffset) =>
+          processTelegramUpdate(update, currentOffset, {
+            handleControlImpl: primaryControl,
+            saveOffsetImpl: () => Promise.resolve(),
+          }),
+      });
+      offset = batch.offset;
+      if (freeze.isFrozen()) break;
+      if (batch.ingressBlocked) await sleep(3000);
       continue;
     }
     const batch = await processTelegramBatch(items, offset, {
@@ -1030,6 +1348,24 @@ export async function main({
     offset = batch.offset;
     if (batch.ingressBlocked) await sleep(3000);
   }
+  if (freeze.isFrozen()) {
+    await Promise.allSettled([...activeLoops]);
+    if (sendJournal) {
+      const uncertain = await sendJournal.flushPendingAsUncertain(
+        "poll freeze drain",
+      );
+      if (uncertain > 0) {
+        log(
+          `poll freeze: recorded ${uncertain} pending/uncertain outbound send(s)`,
+        );
+      }
+    }
+    detachFreezeWake();
+    removeFreezeSignals?.();
+    setTelegramSendJournal(null);
+    await processLease.close().catch(() => {});
+    log("telegram-poll freeze drain complete; exiting 0");
+  }
 }
 
 export function runEntrypoint(
@@ -1038,6 +1374,20 @@ export function runEntrypoint(
 ): void {
   if (!executedPath || real(fileURLToPath(moduleUrl)) !== real(executedPath))
     return;
+  if (isPollFenceEnabled(process.env)) {
+    void main()
+      .then(() => process.exit(0))
+      .catch((error: unknown) => {
+        console.error(
+          "telegram-poll fatal:",
+          redactPollDiagnostic(
+            error instanceof Error ? error.message : String(error),
+          ),
+        );
+        process.exit(pollFailureExitCode(error));
+      });
+    return;
+  }
   // У остановки моста нет своего пути завершения: задачи в полёте умирают вместе с процессом.
   // Скажем об этом в журнал и пропустим сигнал дальше — обработчик снят, и повторный SIGTERM
   // убивает процесс как раньше, иначе systemd ждал бы нас до SIGKILL.
