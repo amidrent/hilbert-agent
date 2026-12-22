@@ -30,7 +30,8 @@ Environment=HQ_RELAY_URL=http://127.0.0.1:18742 HQ_RELAY_TOKEN_FILE=%h/.config/h
 ReadOnlyPaths=/etc/hilbert
 Environment=HILBERT_HOST_ID=%m
 Environment=TELEGRAM_MIGRATION_NO_DROP=1 HILBERT_POLL_FENCE=1 HILBERT_POLL_GRANT_FILE=/etc/hilbert/poll-grant.json
-UnsetEnvironment=HQ_RELAY_TOKEN SECOND_BRAIN_MCP_TOKEN HILBERT_ALLOW_UNCONFINED_TEST HILBERT_SANDBOX_SCOPED_AUTH
+Environment=HILBERT_TELEGRAM_DELIVERY_SOCKET=%t/hilbert-poll/delivery.sock HILBERT_TELEGRAM_DELIVERY_TOKEN_FILE=%h/.config/hilbert-v4/tg-delivery.token
+UnsetEnvironment=HQ_RELAY_TOKEN SECOND_BRAIN_MCP_TOKEN HILBERT_TELEGRAM_DELIVERY_TOKEN HILBERT_ALLOW_UNCONFINED_TEST HILBERT_SANDBOX_SCOPED_AUTH
 ExecStartPre=/usr/bin/env -- %h/projects/hilbert-runtime/current/ops/hilbert/check-prod-env.sh --hub-poll
 ExecStartPre=/usr/bin/env -- %h/projects/hilbert-runtime/current/bin/node ops/hilbert/cutover/authority.ts startup
 ExecStart=/usr/bin/env -- %h/projects/hilbert-runtime/current/bin/node scripts/telegram-poll.mjs

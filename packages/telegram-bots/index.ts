@@ -51,6 +51,12 @@ export function botIdFromToken(token: string | undefined): string | null {
   return BOT_TOKEN_PATTERN.exec(token.trim())?.groups?.id ?? null;
 }
 
+export function resolvePrimaryTelegramBotId(env: NodeJS.ProcessEnv = process.env): string | null {
+  return botIdFromToken(env.TELEGRAM_BOT_TOKEN) ??
+    (env.HILBERT_HUB_MODE === "1" && validTelegramBotId(env.HILBERT_PRIMARY_BOT_ID)
+      ? env.HILBERT_PRIMARY_BOT_ID : null);
+}
+
 function normalizeUsername(raw: string | undefined): string | undefined {
   if (typeof raw !== "string") return undefined;
   const cleaned = raw.trim().replace(/^@/u, "");
@@ -96,10 +102,9 @@ export function configuredTelegramBots(
 ): TelegramBotConfig[] {
   const primaryToken = String(env.TELEGRAM_BOT_TOKEN ?? "").trim();
   const bots: TelegramBotConfig[] = [];
-  let primaryBotId: string | null = null;
+  const primaryBotId = resolvePrimaryTelegramBotId(env);
 
-  if (primaryToken.length > 0) {
-    primaryBotId = botIdFromToken(primaryToken);
+  if (primaryToken.length > 0 || primaryBotId !== null) {
     const username = normalizeUsername(env.TELEGRAM_BOT_USERNAME);
     bots.push({
       botId: primaryBotId,
@@ -135,7 +140,7 @@ export function resolveTelegramBot(
 export function allTelegramBotTokens(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
-  return [...new Set(configuredTelegramBots(env).map((bot) => bot.token))];
+  return [...new Set(configuredTelegramBots(env).map((bot) => bot.token).filter((token) => token.length > 0))];
 }
 
 /** Множество числовых id всех настроенных ботов этой установки (Ива + коллеги). */
