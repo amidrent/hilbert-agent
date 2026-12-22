@@ -20,6 +20,28 @@ type ErrorLike = { message?: unknown };
 
 const errorMessage = (error: unknown) => (error as ErrorLike).message;
 
+export type TelegramSendJournalLike = {
+  begin(method: string): Promise<string>;
+  complete(id: string): Promise<void>;
+  uncertain(id: string, reason?: string): Promise<void>;
+};
+
+let telegramSendJournal: TelegramSendJournalLike | null = null;
+
+export function setTelegramSendJournal(
+  journal: TelegramSendJournalLike | null,
+): void {
+  telegramSendJournal = journal;
+}
+
+const TELEGRAM_READ_ONLY_METHODS = new Set([
+  "getMe",
+  "getWebhookInfo",
+  "getUpdates",
+  "getFile",
+  "deleteWebhook",
+]);
+
 // Every Bot API call carries a deadline — a hung response must never stall the single polling loop.
 // The default suits normal calls; getUpdates overrides it to sit above its own long-poll window.
 //
@@ -31,7 +53,11 @@ const errorMessage = (error: unknown) => (error as ErrorLike).message;
 async function tg(
   method: string,
   body: unknown,
-  { timeoutMs = 30_000, token }: { timeoutMs?: number; token?: string } = {},
+  {
+    timeoutMs = 30_000,
+    token,
+    signal,
+  }: { timeoutMs?: number; token?: string; signal?: AbortSignal } = {},
 ): Promise<unknown> {
   const base = token ? `https://api.telegram.org/bot${token}` : API;
   // Long-polling getUpdates must not reuse a keep-alive TCP socket across polls:
@@ -42,13 +68,67 @@ async function tg(
     "Content-Type": "application/json",
     ...(method === "getUpdates" ? { Connection: "close" } : {}),
   };
-  const res = await fetch(`${base}/${method}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(await redactTelegramBody(body ?? {})),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  return res.json();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
+  const journal =
+    telegramSendJournal !== null &&
+    !TELEGRAM_READ_ONLY_METHODS.has(method)
+      ? telegramSendJournal
+      : null;
+  let sendId: string | undefined;
+  if (journal) sendId = await journal.begin(method);
+  try {
+    const res = await fetch(`${base}/${method}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(await redactTelegramBody(body ?? {})),
+      signal: requestSignal,
+    });
+    let payload: unknown;
+    if (res.status === 409) {
+      try {
+        payload = await res.json();
+      } catch {
+        payload = {
+          ok: false,
+          error_code: 409,
+          description: "HTTP 409 Conflict",
+        };
+      }
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "error_code" in payload === false
+      ) {
+        payload = { ...(payload as Record<string, unknown>), error_code: 409 };
+      } else if (typeof payload !== "object" || payload === null) {
+        payload = {
+          ok: false,
+          error_code: 409,
+          description: String(payload),
+        };
+      }
+    } else {
+      payload = await res.json();
+    }
+    if (journal && sendId !== undefined) {
+      if ((res as { ok?: unknown }).ok === false) {
+        await journal.uncertain(sendId, `${method} returned ok:false`);
+      } else {
+        await journal.complete(sendId);
+      }
+    }
+    return payload;
+  } catch (error) {
+    if (journal && sendId !== undefined) {
+      await journal
+        .uncertain(sendId, String(errorMessage(error) ?? "send failed"))
+        .catch(() => {});
+    }
+    throw error;
+  }
 }
 
 // Read a web ReadableStream as UTF-8 text with a HARD cap: it stops and cancels the stream the moment
