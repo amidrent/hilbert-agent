@@ -446,7 +446,13 @@ export function writeFileAtomicSync(
       afterStep?.("linearize-directory-proof", snapshot.path);
     for (const identity of proofsConfirmed ? [] : identities.slice(1)) {
       const directory = identity.path;
-      directoryFd = openSync(directory, "r");
+      try {
+        directoryFd = openSync(directory, "r");
+      } catch (openErr) {
+        if (dirname(directory) === directory && (errorCode(openErr) === "EACCES" || errorCode(openErr) === "EPERM"))
+          continue;
+        throw openErr;
+      }
       afterStep?.("open-directory", directory);
       const openedDirectory = fstatSync(directoryFd, { bigint: true });
       afterStep?.("stat-parent-snapshot", directory);
@@ -553,7 +559,13 @@ export async function writeFileAtomic(
       afterStep?.("linearize-directory-proof", snapshot.path);
     for (const identity of proofsConfirmed ? [] : identities.slice(1)) {
       const directory = identity.path;
-      directoryHandle = await open(directory, "r");
+      try {
+        directoryHandle = await open(directory, "r");
+      } catch (openErr) {
+        if (dirname(directory) === directory && (errorCode(openErr) === "EACCES" || errorCode(openErr) === "EPERM"))
+          continue;
+        throw openErr;
+      }
       afterStep?.("open-directory", directory);
       const openedDirectory = await directoryHandle.stat({ bigint: true });
       afterStep?.("stat-parent-snapshot", directory);
