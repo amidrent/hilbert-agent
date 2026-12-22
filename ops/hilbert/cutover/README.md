@@ -12,6 +12,10 @@ Every operator phase takes a new signed `plan.json` (`{payload,signature}`; base
 
 For return use a **new** current brain observation `/etc/hilbert/bot-return.json`, signed with context `bot-return`, covering the T20 ACTIVE object plus `activeReturn` readiness, mirror, maintenance freeze and budget fields. `host` is the destination machine ID and `generation` is the proposed worker grant. Include the same `bot_return_id` in every return plan. Provision a reviewed worker poll unit with the `authority.ts startup` precheck and `HILBERT_RETURN_WORKER=1`; no unattended worker poll restart without a fresh ACTIVE record. Never interpret a missing receipt as permission. Hold at cap, escalate, prefer in-place repair. Only the owner socket may clear the interlock after successful remigration.
 
+## Delivery prerequisite (blocking)
+
+The existing generic core Bot API client in `packages/iva-core/src/telegram.ts` requires a bot credential for direct sends. Do **not** give core that credential. Before dark qualification, freeze or enable, independently prove a scoped, poll-owned delivery path using isolated state and no live outbound traffic; bind its reviewed receipt digest as `tokenless_delivery_proof`. Without a compatible adapter and this proof, stop before fencing the serving host.
+
 ## Barrier sequence
 
 Run `node cutover/handoff.ts PHASE PLAN [NEW_STAGE_DIR]` locally as the service UID. For the two **authority** phases only, the privileged operator runs a separately reviewed, root-owned installation of `node cutover/authority.ts PHASE PLAN`, never a checkout or a user-controlled Node executable. `/etc/hilbert` must be root-controlled. Use the approved service UID (`service_uid`) and a single operator lock. The T15 file is service-owned 0600 in the root-controlled directory with a read-only unit mount. An abandoned `.pending` file is a hard stop, not a retry signal.

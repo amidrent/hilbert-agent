@@ -145,6 +145,31 @@ export function liveUnit(unit: string, root: string) {
   if (unit !== "hilbert.slice") {
     requireOK(/^[1-9]\d*$/.test(p.MainPID), "missing PID");
     const expected = unit === relay ? "hilbert-hq-relay" : "node";
+    const proc = `/proc/${p.MainPID}`;
+    requireOK(
+      readlinkSync(join(proc, "cwd")) === root &&
+        readlinkSync(join(proc, "exe")) === join(root, "bin", expected),
+      "stale revision",
+    );
+    requireOK(
+      /^NoNewPrivs:\s+1$/m.test(readFileSync(join(proc, "status"), "utf8")),
+      "effective NNP",
+    );
+    const args = readFileSync(join(proc, "cmdline"), "utf8").split("\0");
+    if (unit === mcp)
+      requireOK(
+        args.includes("--fts-only") &&
+          !args.some((a) => /^--(?:embed|preload|rerank)/.test(a)),
+        "MCP mode",
+      );
+    if (unit === core || unit === poll)
+      requireOK(
+        args[1] ===
+          (unit === core
+            ? "packages/iva-core/bin/eve.js"
+            : "scripts/telegram-poll.mjs"),
+        "entrypoint",
+      );
     requireOK(
       digest(`/proc/${p.MainPID}/exe`) === digest(join(root, "bin", expected)),
       "runtime drift",

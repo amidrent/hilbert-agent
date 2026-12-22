@@ -220,7 +220,10 @@ async function main() {
         "unit pin",
       );
     if (phase === "freeze") {
-      requireOK(p.dark_verified === true, "dark stage missing");
+      requireOK(
+        p.dark_verified === true && hex(p.tokenless_delivery_proof),
+        "dark stage or tokenless delivery proof missing",
+      );
       guard();
       await freeze();
       return { drain_exit: 0 };
@@ -267,6 +270,7 @@ async function main() {
     requireOK(
       p.isolated_state === true &&
         p.delivery_disabled === true &&
+        hex(p.tokenless_delivery_proof) &&
         p.ro_denied === true &&
         p.bridge_authenticated === true &&
         p.bm25 === true &&
@@ -313,6 +317,7 @@ async function main() {
   );
   requireOK(
     p.recovery_ok === true &&
+      hex(p.tokenless_delivery_proof) &&
       p.bridge_authenticated === true &&
       p.relay_ready === true &&
       p.bm25 === true &&
