@@ -1,0 +1,10 @@
+.private-export-*/
+*.sqlite
+*.sqlite-*
+*.sqlite.part
+*.token
+worker.key
+worker.pub
+manifest.json
+/hilbert-vault-receive
+/hilbert-vault-forward
