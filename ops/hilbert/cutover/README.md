@@ -14,7 +14,9 @@ For return use a **new** current brain observation `/etc/hilbert/bot-return.json
 
 ## Delivery prerequisite (blocking)
 
-The existing generic core Bot API client in `packages/iva-core/src/telegram.ts` requires a bot credential for direct sends. Do **not** give core that credential. Before dark qualification, freeze or enable, independently prove a scoped, poll-owned delivery path using isolated state and no live outbound traffic; bind its reviewed receipt digest as `tokenless_delivery_proof`. Without a compatible adapter and this proof, stop before fencing the serving host.
+Only poll holds the Bot API credential. Provision a separate random `0600` `%h/.config/hilbert-v4/tg-delivery.token` for both units, distinct from the relay and MCP tokens. Do not put delivery settings in either env file. The signed units select `%t/hilbert-poll/delivery.sock` (private directory, socket `0600`). Poll opens the scoped HTTP relay after readiness and ownership checks, checks the live grant and chat scope per call, and journals mutations. In dark stage the socket is unavailable; Core must not fall back to direct HTTP. Freeze drains delivery before the journal barrier. Reconcile uncertain sends manually.
+
+From the clean candidate checkout on the worker run `node ops/hilbert/cutover/tokenless-delivery-proof.ts <receipt.json>` with Node 24 and a private output path outside Git. Review the isolated receipt, matching `git_head`, `spec_sha256`, all checks true, no Core bot token and no live traffic. Recompute `receipt_sha256` over compact recursively key-sorted JSON excluding that field. Bind this digest as `tokenless_delivery_proof` in the signed plan before dark qualification, freeze or enable. This is not live acceptance. Missing or mismatched proof blocks fencing the serving host.
 
 ## Barrier sequence
 

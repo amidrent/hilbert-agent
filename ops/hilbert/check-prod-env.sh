@@ -54,6 +54,15 @@ case $mode in
     private_file "$ro" relay-ro
     [[ ${HQ_RELAY_TOKEN_FILE:-$ro} == "$ro" && ! -v HQ_RELAY_TOKEN && ! -v HQ_RELAY_RW_TOKEN && ! -v HQ_RELAY_RW_TOKEN_FILE && ! -v TELEGRAM_BOT_TOKEN && ! -v TELEGRAM_BOT_TOKEN_FILE ]] || fail 'core credential boundary' ;;
 esac
+if [[ $mode == core || $mode == poll ]]; then
+  tg_delivery=$HOME/.config/hilbert-v4/tg-delivery.token
+  private_file "$tg_delivery" tg-delivery
+  [[ ${HILBERT_TELEGRAM_DELIVERY_TOKEN_FILE-$tg_delivery} == "$tg_delivery" && ! -v HILBERT_TELEGRAM_DELIVERY_TOKEN ]] || fail 'invalid delivery credential'
+  relay=$ro
+  [[ $mode != poll ]] || relay=$rw
+  delivery_secret=$(tr -d '[:space:]' < "$tg_delivery")
+  [[ $delivery_secret != "$(tr -d '[:space:]' < "$relay")" ]] || fail 'delivery and relay tokens coincide'
+fi
 private_file "$file" hilbert.env
 # Bash would otherwise silently discard NUL bytes in a line-oriented read.
 if IFS= read -r -d '' _ < "$file"; then fail 'invalid hilbert.env bytes'; fi
@@ -65,7 +74,7 @@ while IFS= read -r line || [[ -n $line ]]; do
   key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
   [[ ! -v values[$key] ]] || fail 'duplicate hilbert.env assignment'
   case "$key" in
-    HQ_RELAY_TOKEN|HQ_RELAY_TOKEN_FILE|SECOND_BRAIN_MCP_TOKEN|IVA_ENV_FILE|ASSISTANT_DATA_DIR|ASSISTANT_VAULT_DIR|IVA_LOCK_DIR|IVA_ROOT|HOST|PORT|IVA_PORT|ASSISTANT_HOST|WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS|HILBERT_ENABLED|HILBERT_SANDBOX_SCOPED_AUTH|TELEGRAM_MIGRATION_NO_DROP|HILBERT_ALLOW_UNCONFINED_TEST|PATH|HOME|ASSISTANT_BEARER_FILE|ANTIGRAVITY_COMMAND|AGY_COMMAND|CLAUDE_COMMAND|OLLAMA_BASE_URL|NODE_OPTIONS|LD_*|BASH_ENV|ENV|INVOCATION_ID)
+    HILBERT_TELEGRAM_DELIVERY_SOCKET|HILBERT_TELEGRAM_DELIVERY_TOKEN|HILBERT_TELEGRAM_DELIVERY_TOKEN_FILE|HQ_RELAY_TOKEN|HQ_RELAY_TOKEN_FILE|SECOND_BRAIN_MCP_TOKEN|IVA_ENV_FILE|ASSISTANT_DATA_DIR|ASSISTANT_VAULT_DIR|IVA_LOCK_DIR|IVA_ROOT|HOST|PORT|IVA_PORT|ASSISTANT_HOST|WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS|HILBERT_ENABLED|HILBERT_SANDBOX_SCOPED_AUTH|TELEGRAM_MIGRATION_NO_DROP|HILBERT_ALLOW_UNCONFINED_TEST|PATH|HOME|ASSISTANT_BEARER_FILE|ANTIGRAVITY_COMMAND|AGY_COMMAND|CLAUDE_COMMAND|OLLAMA_BASE_URL|NODE_OPTIONS|LD_*|BASH_ENV|ENV|INVOCATION_ID)
       fail "forbidden hilbert.env key: $key" ;;
   esac
   if [[ $mode != legacy ]]; then
@@ -114,6 +123,7 @@ if [[ $mode == core ]]; then
   sb=$HOME/.config/hilbert-v4/sb-mcp.token
   [[ ${values[SECOND_BRAIN_MCP_TOKEN_FILE]:-} == "$sb" ]] || fail 'invalid MCP credential'
   private_file "$sb" sb-mcp
+  [[ $delivery_secret != "$(tr -d '[:space:]' < "$sb")" ]] || fail 'delivery and MCP tokens coincide'
   [[ $provider != custom || -n ${values[CUSTOM_API_KEY]:-} ]] || fail 'missing CUSTOM_API_KEY'
   exit 0
 fi

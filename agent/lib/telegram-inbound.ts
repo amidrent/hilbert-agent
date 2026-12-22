@@ -7,6 +7,7 @@
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import {
   parsePeerBotOrigin,
+  resolvePrimaryTelegramBotId,
   TELEGRAM_PEER_BOT_FROM_FIELD,
   type PeerBotOrigin,
 } from "../../packages/telegram-bots/index.ts";
@@ -688,7 +689,7 @@ export async function runTelegramInbound(
   const selfBotId =
     effects.selfBotId ??
     effects.botId ??
-    env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0];
+    resolvePrimaryTelegramBotId(env);
   const rawPeerOrigin = parsePeerBotOrigin(raw[TELEGRAM_PEER_BOT_FROM_FIELD]);
   const peerOrigin =
     colleaguesEnabled &&
@@ -966,7 +967,7 @@ export async function runTelegramInbound(
     raw,
     sanitizeInbound,
     hasInboundAttackSignal,
-    effects.botId ?? process.env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0],
+    effects.botId ?? resolvePrimaryTelegramBotId(env) ?? undefined,
   );
   if (replyContext !== null) {
     if (replyContext.flagged) {

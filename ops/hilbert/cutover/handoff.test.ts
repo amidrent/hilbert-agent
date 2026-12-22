@@ -262,10 +262,33 @@ test("hub core/poll credential split; unsafe env and permissive recovery rejecte
     common +
     `MODEL_PROVIDER=opencode\nOPENCODE_MODEL=test\nOPENCODE_API_KEY=test\nSECOND_BRAIN_MCP_URL=http://127.0.0.1:18743/mcp\nSECOND_BRAIN_MCP_TOKEN_FILE=${tokens}/sb-mcp.token\nHQ_RELAY_URL=http://127.0.0.1:18742\n`;
   const file = join(dir, "hilbert.env"),
-    check = (mode: string) =>
-      spawnSync(join(ops, "check-prod-env.sh"), [mode], { env: { HOME: home } })
+    check = (mode: string, env: NodeJS.ProcessEnv = {}) =>
+      spawnSync(join(ops, "check-prod-env.sh"), [mode], { env: { HOME: home, ...env } })
         .status;
+  const delivery = join(tokens, "tg-delivery.token");
+  const poll = join(dir, "poll.env");
+  const pollBody = common + "TELEGRAM_BOT_TOKEN=1:fixture\n";
   write(file, body);
+  write(poll, pollBody);
+  for (const mode of ["--hub-mode", "--hub-poll"]) assert.notEqual(check(mode), 0);
+  for (const [mode, path, contents, collisions] of [
+    ["--hub-mode", file, body, ["hq-relay-ro", "sb-mcp"]],
+    ["--hub-poll", poll, pollBody, ["hq-relay"]],
+  ] as const) {
+    for (const secret of collisions) {
+      write(delivery, secret + "\n");
+      assert.notEqual(check(mode), 0);
+    }
+    write(delivery, "tg-delivery");
+    assert.equal(check(mode, { HILBERT_TELEGRAM_DELIVERY_TOKEN_FILE: delivery }), 0);
+    assert.notEqual(check(mode, { HILBERT_TELEGRAM_DELIVERY_TOKEN_FILE: file }), 0);
+    assert.notEqual(check(mode, { HILBERT_TELEGRAM_DELIVERY_TOKEN: "" }), 0);
+    for (const key of ["SOCKET", "TOKEN", "TOKEN_FILE"]) {
+      write(path, contents + `HILBERT_TELEGRAM_DELIVERY_${key}=bad\n`);
+      assert.notEqual(check(mode), 0);
+    }
+    write(path, contents);
+  }
   assert.equal(check("--hub-mode"), 0);
   for (const key of [
     "TELEGRAM_BOT_TOKEN",
@@ -277,7 +300,6 @@ test("hub core/poll credential split; unsafe env and permissive recovery rejecte
     write(file, body + key + "=bad\n");
     assert.notEqual(check("--hub-mode"), 0);
   }
-  write(join(dir, "poll.env"), common + "TELEGRAM_BOT_TOKEN=1:fixture\n");
   assert.equal(check("--hub-poll"), 0);
   assert.equal(
     spawnSync(process.execPath, [
@@ -320,8 +342,8 @@ test("unit limits, diagnostic policy, fail closed outside delegated core", () =>
       .production_child_helpers,
     [],
   );
-  const result = spawnSync(join(dir, "hub-bwrap-canary.sh"), [], {
-    encoding: "utf8",
+  const result = spawnSync("/bin/bash", ["-p", join(dir, "hub-bwrap-canary.sh")], {
+    env: {}, encoding: "utf8",
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /SANDBOX_UNAVAILABLE/);

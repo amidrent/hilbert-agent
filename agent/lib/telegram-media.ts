@@ -32,6 +32,7 @@ import { resolveVaultDir } from "@iva/vault-dir";
 export type TelegramMediaEffects = {
   readonly botId?: string;
   readonly botToken?: string;
+  readonly downloadFile?: (fileId: string) => Promise<{ bytes: ArrayBuffer } | { tooBig: true } | null>;
   readonly apiBaseUrl?: string;
   readonly request: (
     method: string,
@@ -64,6 +65,8 @@ async function fetchTelegramFile(
   botToken?: string,
   baseUrl = telegramApiBaseUrl(),
 ): Promise<{ bytes: ArrayBuffer } | { tooBig: true } | null> {
+  const token = botToken ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
+  if (process.env.HILBERT_HUB_MODE === "1" && !token) return null;
   const r = await request("getFile", { file_id: fileId });
   const body = r.body as {
     result?: { file_path?: string };
@@ -75,7 +78,6 @@ async function fetchTelegramFile(
       return { tooBig: true };
     return null;
   }
-  const token = botToken ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   try {
     const dl = await fetch(`${baseUrl}/file/bot${token}/${filePath}`, {
@@ -164,12 +166,14 @@ export async function processMediaPart(
         }
       }
       if (!rel) {
-        const file = await fetchTelegramFile(
-          effects.request,
-          media.fileId,
-          effects.botToken,
-          effects.apiBaseUrl,
-        );
+        const file = effects.downloadFile
+          ? await effects.downloadFile(media.fileId)
+          : await fetchTelegramFile(
+              effects.request,
+              media.fileId,
+              effects.botToken,
+              effects.apiBaseUrl,
+            );
         if (file && "tooBig" in file) {
           if (writeToOwnerVault) {
             appendDaily(

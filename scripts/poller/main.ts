@@ -46,12 +46,13 @@ import {
   isPollFenceEnabled,
   migrationDropForbidden,
   pollDurableInboxFile,
+  pollConflictLatchFile,
   pollPendingSendsFile,
   recordTelegramConflictLatch,
   redactPollDiagnostic,
   type PollFenceContext,
 } from "./poll-fence-runtime.ts";
-import { isTelegramConflictPayload } from "../../ops/hilbert/poll-fence/latch.ts";
+import { isTelegramConflictPayload, readConflictLatch } from "../../ops/hilbert/poll-fence/latch.ts";
 import { probeCoreReadiness } from "../../ops/hilbert/poll-fence/readiness.ts";
 import { TelegramSendJournal } from "../../ops/hilbert/poll-fence/pending-sends.ts";
 import {
@@ -900,38 +901,77 @@ export async function main({
   // The kernel-held lease is the first startup side effect. Reconciliation below
   // can call Bot API, so no weaker in-process flag can guard this boundary.
   const processLease = await acquireProcessLockImpl();
-  const startup = await prepareTelegramStartup(processLease);
-  let fenceContext: PollFenceContext | null = null;
-  let sendJournal: TelegramSendJournal | null = null;
-  if (fenceEnabled) {
-    fenceContext = await assertPrimaryPollOwnership({
-      botToken: TOKEN,
-      dataDir: DATA_DIR,
-      env: process.env,
-      logImpl: log,
+  const socketPath = process.env.HILBERT_TELEGRAM_DELIVERY_SOCKET;
+  let sendJournal: TelegramSendJournal | undefined;
+  let pollDeliveryServer: { close(): Promise<void> } | undefined;
+  const removeFreezeSignals = fenceEnabled ? installFreezeSignalHandlers(freeze) : null;
+  let failed = false;
+  try {
+    const startup = await prepareTelegramStartup(processLease);
+    const owner = await assertPrimaryPollOwnership({
+      botToken: TOKEN, dataDir: DATA_DIR, env: process.env, logImpl: log,
     });
-    if (startup.offset === null) {
+    if (fenceEnabled && startup.offset === null) {
       throw new Error(
         "HILBERT_POLL_FENCE=1 requires a durable migrated telegram-offset.json; refusing to drop pending updates",
       );
     }
-    try {
-      await probeCoreReadiness({ host: HOST, env: process.env });
-    } catch (error) {
-      log(
-        "[poll-fence] core readiness failed:",
-        redactPollDiagnostic(
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
-      throw error;
+    if (fenceEnabled || socketPath) {
+      try {
+        await probeCoreReadiness({ host: HOST, env: process.env });
+      } catch (error) {
+        log("[poll-fence] core readiness failed:", redactPollDiagnostic(error));
+        throw error;
+      }
+      if (owner) log(`[poll-fence] ownership verified bot=${owner.botId} host=${owner.hostId} generation=${owner.generation}`);
+      sendJournal = new TelegramSendJournal(pollPendingSendsFile(DATA_DIR));
+      setTelegramSendJournal(sendJournal);
+      if (socketPath && !freeze.isFrozen()) {
+        const { startPollDeliveryServer, liveDeliveryGrant } = await import("../../ops/hilbert/poll-delivery/server.ts");
+        pollDeliveryServer = await startPollDeliveryServer({
+          socketPath, tokenFile: process.env.HILBERT_TELEGRAM_DELIVERY_TOKEN_FILE ?? "",
+          botToken: TOKEN, sendJournal,
+          isDeliveryAllowed: async () => {
+            if (freeze.isFrozen()) return false;
+            const valid = owner ? await liveDeliveryGrant(owner)
+              : !fenceEnabled && !await readConflictLatch(pollConflictLatchFile(DATA_DIR));
+            assertTelegramProcessLease(processLease);
+            return valid && !freeze.isFrozen();
+          },
+        });
+      }
     }
-    log(
-      `[poll-fence] ownership verified bot=${fenceContext?.botId} host=${fenceContext?.hostId} generation=${fenceContext?.generation}`,
-    );
-    sendJournal = new TelegramSendJournal(pollPendingSendsFile(DATA_DIR));
-    setTelegramSendJournal(sendJournal);
+    if (!freeze.isFrozen()) await runPollLoops(processLease, startup, freeze, owner);
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try {
+      await pollDeliveryServer?.close();
+      const uncertain = await sendJournal?.flushPendingAsUncertain(
+        freeze.isFrozen() ? "poll freeze drain" : "poll exit",
+      );
+      if (uncertain) log(`poll exit: recorded ${uncertain} pending/uncertain outbound send(s)`);
+    } catch (error) {
+      // Cleanup must not mask a non-restartable ownership/conflict exit (76/75).
+      if (!failed) throw error;
+      log("[poll-fence] delivery cleanup failed");
+    } finally {
+      removeFreezeSignals?.();
+      setTelegramSendJournal(null);
+      await processLease.close().catch(() => {});
+    }
   }
+  if (freeze.isFrozen()) log("telegram-poll freeze drain complete; exiting 0");
+}
+
+async function runPollLoops(
+  processLease: TelegramProcessLease,
+  startup: Awaited<ReturnType<typeof prepareTelegramStartup>>,
+  freeze: ReturnType<typeof createFreezeController>,
+  fenceContext: PollFenceContext | null,
+) {
+  const fenceEnabled = fenceContext !== null;
   log(`telegram-poll start → messages ${ACCEPTANCE_ROUTE}; callbacks ${ROUTE}`);
   await removeStaleUpdateJobs();
   // The update that restarted this bridge left its final screen to us: its own
@@ -984,9 +1024,6 @@ export async function main({
   const bots = initialBots.length > 0 ? initialBots : BOTS;
   const primaryBot = bots[0];
   const wakeSignal = createWakeSignal();
-  const removeFreezeSignals = fenceEnabled
-    ? installFreezeSignalHandlers(freeze)
-    : null;
   const detachFreezeWake = freeze.onRequest(() => wakeSignal.wake());
   const activeLoops = new Set<Promise<void>>();
   const fatalBotState: { error: Error | null } = { error: null };
@@ -1230,7 +1267,7 @@ export async function main({
       if (fenceEnabled && isTelegramConflictPayload(error)) {
         const reason = redactPollDiagnostic(
           errorMessage(error) ?? "Telegram getUpdates conflict",
-          [TOKEN],
+          [primaryBot.token],
         );
         await recordTelegramConflictLatch({
           context: fenceContext,
@@ -1256,7 +1293,7 @@ export async function main({
       if (fenceEnabled && isTelegramConflictPayload(data)) {
         const reason = redactPollDiagnostic(
           data.description ?? "Telegram getUpdates conflict",
-          [TOKEN],
+          [primaryBot.token],
         );
         await recordTelegramConflictLatch({
           context: fenceContext,
@@ -1350,21 +1387,7 @@ export async function main({
   }
   if (freeze.isFrozen()) {
     await Promise.allSettled([...activeLoops]);
-    if (sendJournal) {
-      const uncertain = await sendJournal.flushPendingAsUncertain(
-        "poll freeze drain",
-      );
-      if (uncertain > 0) {
-        log(
-          `poll freeze: recorded ${uncertain} pending/uncertain outbound send(s)`,
-        );
-      }
-    }
     detachFreezeWake();
-    removeFreezeSignals?.();
-    setTelegramSendJournal(null);
-    await processLease.close().catch(() => {});
-    log("telegram-poll freeze drain complete; exiting 0");
   }
 }
 

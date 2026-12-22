@@ -1423,7 +1423,8 @@ test("both Telegram HTTP routes persist gated model input exactly once", async (
   for (const path of ["/eve/v1/telegram", "/eve/v1/telegram/accepted"]) {
     await t.test(path, async () => {
       const accepted = path.endsWith("/accepted");
-      const chatId = accepted ? 302 : 301;
+      // A verified private Telegram chat has the same id as its sender.
+      const chatId = 42;
       const key = `${chatId}:`;
       const reply = {
         message_id: 100,
@@ -1448,6 +1449,7 @@ test("both Telegram HTTP routes persist gated model input exactly once", async (
           headers: {
             "content-type": "application/json",
             "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+            "x-iva-telegram-bot-id": "999",
           },
           body: JSON.stringify(
             accepted ? addTelegramQueueReceipt(update) : update,
@@ -1586,10 +1588,11 @@ test("both Telegram HTTP routes persist gated model input exactly once", async (
       );
       assert.notEqual(reopened.id, continued.id);
       assert.equal(core.sessions.reset(reopened.id).status, "reset");
-      await deliver(
+      const last = await deliver(
         { text: "clean after close", reply_to_message: reply },
         `${quote}\n\nclean after close`,
       );
+      assert.equal(core.sessions.reset(last.id).status, "reset");
     });
   }
 });

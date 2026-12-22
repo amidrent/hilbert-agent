@@ -10,7 +10,7 @@ import {
   type AuthFn,
 } from "eve/channels/auth";
 import {
-  botIdFromToken,
+  resolvePrimaryTelegramBotId,
   TELEGRAM_BOT_ID_HEADER,
   validTelegramBotId,
 } from "../../packages/telegram-bots/index.ts";
@@ -90,7 +90,7 @@ export function colleagueBotIdOfTurn(
   ctx: Parameters<typeof isHelperTurn>[0],
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const primaryBotId = botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+  const primaryBotId = resolvePrimaryTelegramBotId(env);
   for (const auth of [
     ctx?.session?.auth?.current,
     ctx?.session?.auth?.initiator,
@@ -116,7 +116,7 @@ function serviceAuth(
   const turn = request.headers.get("x-iva-turn");
   if (turn === null || !TURN_KINDS.has(turn)) return SERVICE_AUTH;
   const rawBotId = request.headers.get(TELEGRAM_BOT_ID_HEADER)?.trim();
-  const primaryBotId = botIdFromToken(process.env.TELEGRAM_BOT_TOKEN);
+  const primaryBotId = resolvePrimaryTelegramBotId();
   const colleagueBotId =
     validTelegramBotId(rawBotId) && rawBotId !== primaryBotId
       ? rawBotId

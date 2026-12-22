@@ -95,7 +95,14 @@ export interface TelegramChannelCredentials extends TelegramCredentials {
   readonly webhookVerifier?: TelegramWebhookVerifier;
 }
 
+export type TelegramApiRequestTransport = (input: {
+  readonly body?: JsonObject;
+  readonly method: string;
+  readonly signal?: AbortSignal;
+}) => Promise<TelegramApiResponse>;
+
 export interface TelegramApiOptions {
+  readonly transport?: TelegramApiRequestTransport;
   readonly apiBaseUrl?: string;
   readonly credentials?: TelegramCredentials;
   readonly fetch?: TelegramFetch;
@@ -471,20 +478,22 @@ export async function callTelegramApi(input: {
   readonly botToken?: TelegramBotToken;
   readonly fetch?: TelegramFetch;
   readonly method: string;
+  readonly transport?: TelegramApiRequestTransport;
+  readonly signal?: AbortSignal;
 }): Promise<TelegramApiResponse> {
+  const clean = input.body === undefined ? undefined :
+    Object.fromEntries(Object.entries(input.body).filter(([, value]) => value !== undefined));
+  if (input.transport !== undefined) {
+    return await input.transport({ method: input.method, body: clean, signal: input.signal });
+  }
   const apiFetch = input.fetch ?? fetch;
   const token = await resolveTelegramBotToken(input.botToken);
   const init: RequestInit = {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
   };
-  if (input.body !== undefined) {
-    const clean: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(input.body)) {
-      if (v !== undefined) clean[k] = v;
-    }
-    init.body = JSON.stringify(clean);
-  }
+  if (clean !== undefined) init.body = JSON.stringify(clean);
+  if (input.signal) init.signal = input.signal;
   const response = await apiFetch(
     `${input.apiBaseUrl ?? "https://api.telegram.org"}/bot${token}/${encodeURIComponent(input.method)}`,
     init,
@@ -514,11 +523,15 @@ export async function sendTelegramMessage(
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
+    transport: input.transport,
     method: "sendMessage",
     body: { ...(input.body as unknown as JsonObject), chat_id: input.chatId },
   });
   if (!response.ok) {
-    throw new Error(`Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+    throw Object.assign(
+      new Error(`Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`),
+      { status: response.status },
+    );
   }
   return toMessageResult(response.body);
 }
@@ -530,6 +543,7 @@ export async function sendTelegramChatAction(
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
+    transport: input.transport,
     method: "sendChatAction",
     body: { chat_id: input.chatId, action: input.action, message_thread_id: input.messageThreadId },
   });
@@ -542,6 +556,7 @@ export async function answerTelegramCallbackQuery(
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
+    transport: input.transport,
     method: "answerCallbackQuery",
     body: { callback_query_id: input.callbackQueryId, show_alert: input.showAlert, text: input.text },
   });
@@ -559,6 +574,7 @@ export async function editTelegramMessageText(
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
+    transport: input.transport,
     method: "editMessageText",
     body: {
       chat_id: input.chatId,
@@ -580,6 +596,7 @@ export async function editTelegramMessageReplyMarkup(
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
+    transport: input.transport,
     method: "editMessageReplyMarkup",
     body: {
       chat_id: input.chatId,
@@ -762,8 +779,7 @@ function buildHandle(
     let first: TelegramMessageResult | null = null;
     for (const part of parts) {
       const posted = await sendTelegramMessage({
-        apiBaseUrl: api?.apiBaseUrl,
-        fetch: api?.fetch,
+        ...api,
         credentials,
         chatId: state.chatId ?? "",
         body: {
@@ -794,9 +810,8 @@ function buildHandle(
     messageThreadId: state.messageThreadId ?? undefined,
     request: (method, body) =>
       callTelegramApi({
-        apiBaseUrl: api?.apiBaseUrl,
+        ...api,
         botToken: credentials?.botToken,
-        fetch: api?.fetch,
         method,
         body: body as JsonObject | undefined,
       }),
@@ -815,8 +830,7 @@ function buildHandle(
     startTyping: async (action = "typing") => {
       if (!state.chatId) return;
       await sendTelegramChatAction({
-        apiBaseUrl: api?.apiBaseUrl,
-        fetch: api?.fetch,
+        ...api,
         credentials,
         chatId: state.chatId,
         action,
@@ -825,23 +839,20 @@ function buildHandle(
     },
     answerCallbackQuery: (query) =>
       answerTelegramCallbackQuery({
-        apiBaseUrl: api?.apiBaseUrl,
-        fetch: api?.fetch,
+        ...api,
         credentials,
         ...query,
       }),
     editMessageReplyMarkup: (args) =>
       editTelegramMessageReplyMarkup({
-        apiBaseUrl: api?.apiBaseUrl,
-        fetch: api?.fetch,
+        ...api,
         credentials,
         chatId: state.chatId ?? "",
         ...args,
       }),
     editMessageText: (args) =>
       editTelegramMessageText({
-        apiBaseUrl: api?.apiBaseUrl,
-        fetch: api?.fetch,
+        ...api,
         credentials,
         chatId: state.chatId ?? "",
         ...args,

@@ -23,6 +23,7 @@ import { TELEGRAM_QUEUE_RECEIPT_FIELD } from "./telegram-parts.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import {
   botIdFromUpdate,
+  resolvePrimaryTelegramBotId,
   botScopedKey,
   isConfiguredPeerBot,
   liveTelegramEnv,
@@ -87,7 +88,6 @@ type RequestMetadata = {
 };
 
 const receiptContext = new AsyncLocalStorage<ReceiptContext>();
-const BOT_ID_PATTERN = /^(?<id>[1-9]\d*):/u;
 const COMPLETED_UPDATES_LIMIT = 200;
 // Process-local fence for bridge retries while one acceptance is still running.
 // Remove with vercel/eve#2876, when replay can no longer outlive the 90 s acceptance window.
@@ -380,13 +380,6 @@ export async function preparePeerBotWebhookRequest(
   };
 }
 
-function configuredBotId(): string | null {
-  return (
-    BOT_ID_PATTERN.exec(process.env.TELEGRAM_BOT_TOKEN ?? "")?.groups?.id ??
-    null
-  );
-}
-
 export function wrapTelegramQueueOnMessage(
   onMessage: (
     context: TelegramContext,
@@ -599,7 +592,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
       headers: { [TELEGRAM_ACCEPTANCE_KIND_HEADER]: "handled" },
     });
   }
-  const botId = resolvedBot?.botId ?? configuredBotId();
+  const botId = resolvedBot?.botId ?? resolvePrimaryTelegramBotId(env);
   const completedFile =
     options.completedUpdatesFile ??
     join(

@@ -4,6 +4,7 @@ import {
   discardHelperOutcomes,
 } from "../lib/helper-outcome.ts";
 import { randomInt, randomUUID } from "node:crypto";
+import { createHubDeliveryTransport } from "../../ops/hilbert/poll-delivery/client.ts";
 import {
   telegramChannel,
   type TelegramApiOptions,
@@ -167,8 +168,14 @@ export function outboxTransport(
   botToken?: string,
   apiBaseUrl = telegramApiBaseUrl(),
 ): OutboxTransport {
+  const relayed = botToken === "" || process.env.HILBERT_HUB_MODE === "1" ||
+    Boolean(process.env.HILBERT_TELEGRAM_DELIVERY_SOCKET);
+  // A rich send may already have reached Telegram. Don't let the outbox
+  // convert an ambiguous delivery into a second send through its HTML path.
+  let uncertainRich = false;
   const transport: OutboxTransport = {
     async sendHtml(html, opts) {
+      if (uncertainRich) return { ok: false, error: "delivery uncertain", retryPlain: false, stop: true };
       try {
         // eve's TelegramMessageBody type omits parse_mode, но рантайм
         // (normalizeTelegramMessageBody) спредит тело прямо в sendMessage —
@@ -181,6 +188,9 @@ export function outboxTransport(
         } as TelegramMessageBody & { parse_mode: "HTML" });
         return { ok: true };
       } catch (err) {
+        if (relayed && !(err instanceof Error && "status" in err && err.status === 400)) {
+          return { ok: false, error: String(err), retryPlain: false, stop: true };
+        }
         console.error(
           "[telegram] HTML отвергнут, шлю plain:",
           err,
@@ -223,6 +233,7 @@ export function outboxTransport(
         ...(silent ? { disable_notification: true } : {}),
       });
       if (res.ok) return { ok: true };
+      uncertainRich = relayed && res.status >= 500;
       console.error(
         "[telegram] sendRichMessage отвергнут, фолбэк HTML:",
         res.status,
@@ -236,7 +247,8 @@ export function outboxTransport(
         retryPlain: false,
       };
     } catch (err) {
-      console.error("[telegram] sendRichMessage упал, фолбэк HTML:", err);
+      uncertainRich = relayed;
+      console.error("[telegram] sendRichMessage failed:", err);
       return { ok: false, error: String(err), retryPlain: false };
     }
   };
@@ -254,11 +266,9 @@ export function outboxTransport(
                 error: "TELEGRAM_RICH_REPLIES=never",
                 retryPlain: false,
               };
-  const token =
-    botToken ?? activeTelegramBot()?.token ?? process.env.TELEGRAM_BOT_TOKEN;
-  if (TELEGRAM_WIDGETS === "auto" && token)
+  if (TELEGRAM_WIDGETS === "auto")
     transport.sendWidget = (html, caption) =>
-      sendWidget(token, tg, html, caption, silent, apiBaseUrl);
+      sendWidget(relayed ? undefined : botToken, tg, html, caption, silent, apiBaseUrl);
   return transport;
 }
 
@@ -360,33 +370,33 @@ const withStatusTransport = (channel: {
   statusTransport: statusTransport(channel.telegram),
 });
 
-// sendWidget (Bot API 10.4) идёт своим вызовом, как send_file. Отказ — подпись текстом
-// (шов Outbox).
+// Only legacy callers with an explicit per-bot token use direct HTTP.
 async function sendWidget(
-  token: string,
-  tg: Pick<TelegramHandle, "chatId" | "messageThreadId">,
+  token: string | undefined,
+  tg: Pick<TelegramHandle, "chatId" | "messageThreadId" | "request">,
   html: string,
   caption: string,
   silent: boolean,
   apiBaseUrl: string,
 ): Promise<OutboxAck> {
   try {
-    const res = await fetch(`${apiBaseUrl}/bot${token}/sendWidget`, {
-      method: "POST",
-      signal: AbortSignal.timeout(30_000),
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: tg.chatId,
-        html,
-        ...(caption ? { caption } : {}),
-        ...(tg.messageThreadId !== undefined
-          ? { message_thread_id: tg.messageThreadId }
-          : {}),
-        ...(silent ? { disable_notification: true } : {}),
-      }),
-    });
+    const payload = {
+      chat_id: tg.chatId,
+      html,
+      ...(caption ? { caption } : {}),
+      ...(tg.messageThreadId !== undefined ? { message_thread_id: tg.messageThreadId } : {}),
+      ...(silent ? { disable_notification: true } : {}),
+    };
+    const res = token
+      ? await fetch(`${apiBaseUrl}/bot${token}/sendWidget`, {
+          method: "POST",
+          signal: AbortSignal.timeout(30_000),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+      : await tg.request("sendWidget", payload);
     if (res.ok) return { ok: true };
-    const body = (await res.json().catch(() => null)) as {
+    const body = (res instanceof Response ? await res.json().catch(() => null) : res.body) as {
       description?: unknown;
     } | null;
     const reason =
@@ -400,14 +410,13 @@ async function sendWidget(
       ok: false,
       error: `sendWidget ${res.status}${reason}`,
       retryPlain: false,
+      stop: !token && res.status >= 500,
     };
   } catch (err) {
-    const text = (err instanceof Error ? err.message : String(err)).replaceAll(
-      token,
-      "***",
-    );
+    const message = err instanceof Error ? err.message : String(err);
+    const text = token ? message.replaceAll(token, "***") : message;
     console.error("[telegram] sendWidget упал, шлю подпись:", text);
-    return { ok: false, error: `sendWidget: ${text}`, retryPlain: false };
+    return { ok: false, error: `sendWidget: ${text}`, retryPlain: false, stop: !token };
   }
 }
 
@@ -587,6 +596,8 @@ export function createTelegramChannel(
   } = {},
 ): TelegramChannel {
   const getEnv = options.env ?? (() => liveTelegramEnv(process.env));
+  const hubDelivery = options.api?.transport ? null : createHubDeliveryTransport(getEnv());
+  const transport = options.api?.transport ?? hubDelivery?.transport;
   const apiBaseUrl = telegramApiBaseUrl(getEnv(), options.api?.apiBaseUrl);
   const apiFetch = telegramDraftFetch(options.api?.fetch);
   const reactions = new TelegramTurnReactions();
@@ -647,6 +658,7 @@ export function createTelegramChannel(
     },
     api: {
       ...options.api,
+      transport,
       apiBaseUrl,
       fetch: (input, init) => {
         const url = input instanceof Request ? input.url : String(input);
@@ -983,7 +995,7 @@ export function createTelegramChannel(
                     tg,
                     TELEGRAM_RICH_REPLIES,
                     silent,
-                    bot?.token,
+                    transport ? "" : bot?.token,
                     apiBaseUrl,
                   ),
                   { disablePreview: noPreview },
@@ -1014,7 +1026,7 @@ export function createTelegramChannel(
               ctx.session.id,
               data.turnId,
               { ...data, ...chatQuestion(channel, colleagueId) },
-              failureSender(tg, bot?.token, apiBaseUrl),
+              failureSender(tg, transport ? "" : bot?.token, apiBaseUrl),
             );
           },
         );
@@ -1051,7 +1063,7 @@ export function createTelegramChannel(
               data.sessionId,
               null,
               { ...data, ...chatQuestion(channel, colleagueId) },
-              failureSender(tg, bot?.token, apiBaseUrl),
+              failureSender(tg, transport ? "" : bot?.token, apiBaseUrl),
             );
           },
         );
@@ -1107,6 +1119,7 @@ export function createTelegramChannel(
           ...(colleagueId !== null ? { botId: colleagueId } : {}),
           ...(bot?.botId ? { selfBotId: bot.botId } : {}),
           ...(bot?.token ? { botToken: bot.token } : {}),
+          downloadFile: hubDelivery?.downloadFile,
           botUsername,
           apiBaseUrl,
           isChatConfirmedIdle,
