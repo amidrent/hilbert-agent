@@ -19,7 +19,7 @@ import { sha } from "./proof.ts";
 
 const roots = ["hilbert-prod/data", "hilbert-prod/vault", "hilbert-hq"];
 const skip = (s: string) =>
-  s === "locks" || s.endsWith(".lock") || s.endsWith(".pid");
+  s === "locks" || s.endsWith(".lock") || s.endsWith(".pid") || s.endsWith(".tick");
 function inspect(path: string) {
   const stat = lstatSync(path);
   requireOK(
@@ -118,6 +118,7 @@ export async function stage(root: string, stage: string, bot: string) {
       "--exclude=locks",
       "--exclude=*.lock",
       "--exclude=*.pid",
+      "--exclude=*.tick",
       "--",
       ...roots,
       stage + "/",
