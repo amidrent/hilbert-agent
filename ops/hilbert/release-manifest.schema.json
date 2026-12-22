@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "release_id",
+    "spec_sha256",
+    "node_version",
+    "abi_version",
+    "arch",
+    "source_shas",
+    "lockfile_sha256",
+    "artifacts",
+    "key_id",
+    "signature"
+  ],
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+  },
+  "properties": {
+    "schema_version": { "const": 1 },
+    "release_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"
+    },
+    "spec_sha256": { "$ref": "#/$defs/digest" },
+    "node_version": { "type": "string", "pattern": "^v24\\.[0-9]+\\.[0-9]+$" },
+    "abi_version": { "const": "137" },
+    "arch": { "const": "linux/amd64" },
+    "source_shas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hilbert_agent", "personal_intel"],
+      "properties": {
+        "hilbert_agent": { "$ref": "#/$defs/sha" },
+        "personal_intel": { "$ref": "#/$defs/sha" }
+      }
+    },
+    "lockfile_sha256": { "$ref": "#/$defs/digest" },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["release.tar", "files.json"],
+      "properties": {
+        "release.tar": { "$ref": "#/$defs/digest" },
+        "files.json": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "key_id": { "$ref": "#/$defs/digest" },
+    "signature": { "type": "string", "pattern": "^[A-Za-z0-9+/]{86}==$" }
+  }
+}

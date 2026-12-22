@@ -1,0 +1,25 @@
+[Unit]
+Description=Authenticated read-only Second Brain snapshot receiver
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+Slice=vault-transfer.slice
+ExecStart=/usr/bin/env -- %h/projects/hilbert-runtime/current/bin/hilbert-vault-receive
+RuntimeDirectory=hilbert-vault
+RuntimeDirectoryMode=0700
+Environment=GOMEMLIMIT=20MiB GOMAXPROCS=2
+MemoryAccounting=yes
+MemoryHigh=64M
+MemoryMax=80M
+MemorySwapMax=0
+OOMPolicy=stop
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

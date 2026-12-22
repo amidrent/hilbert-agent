@@ -94,11 +94,14 @@ export async function prepareTelegramStartup(
     loadMarker(markerFile, readFileImpl),
   ]);
   if (
-    process.env.TELEGRAM_MIGRATION_NO_DROP === "1" &&
-    offset.offset === null
+    offset.offset === null &&
+    (process.env.TELEGRAM_MIGRATION_NO_DROP === "1" ||
+      process.env.HILBERT_POLL_FENCE === "1")
   ) {
     throw new Error(
-      "TELEGRAM_MIGRATION_NO_DROP=1 requires a migrated telegram-offset.json; refusing to drop pending updates",
+      process.env.TELEGRAM_MIGRATION_NO_DROP === "1"
+        ? "TELEGRAM_MIGRATION_NO_DROP=1 requires a migrated telegram-offset.json; refusing to drop pending updates"
+        : "HILBERT_POLL_FENCE=1 requires a migrated telegram-offset.json; refusing to drop pending updates",
     );
   }
   const decision = decideTelegramStartup(offset, marker);

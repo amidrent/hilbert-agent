@@ -19,7 +19,24 @@ import { getCliSpawnTelemetry } from "../../../agent/lib/usage-tap.ts";
 import { traceDay, traceFilePath, type TraceEvent } from "../../../agent/lib/trace.ts";
 import { SessionManager } from "./sessions.ts";
 import { SandboxOutputFilter, loadSandboxCanary } from "./sandbox-output-filter.ts";
-import { extractToolResultMeta } from "./tool-broker.ts";
+import { extractToolResultMeta, ToolBroker } from "./tool-broker.ts";
+
+test("hub blocks host dispatch, implicit child and MCP discovery before callbacks", async (t) => {
+  const prev = process.env;
+  process.env = { HILBERT_HUB_MODE: "1", HILBERT_SANDBOX_SCOPED_AUTH: "0", HQ_RELAY_URL: "http://127.0.0.1:18742" };
+  const dir = mkdtempSync(join(tmpdir(), "hub-tools-"));
+  t.after(() => { process.env = prev; rmSync(dir, { recursive: true, force: true }); });
+  const broker = new ToolBroker({ spillDir: dir });
+  broker.registerMcpServer({ name: "helper", listTools: () => assert.fail("connected") } as never);
+  const grant = broker.issueGrant({ auth: null, turnId: "t", sessionId: "s", channelKind: "http", skills: new Map(), emit() {}, abortController: new AbortController() });
+  for (const name of ["helper", "bash", "colleague", "write_file", "connection_search", "connection__helper__exec", "second_brain", "hq_liaison", "goal", "future"]) {
+    const r = await broker.executeTool(grant, name, { action: "prepare_brief" });
+    assert.equal(r.isError, true);
+    assert.equal((r.output as {code:string}).code, "HUB_EXEC_DISABLED");
+  }
+  assert.equal(grant.executedToolCalls, 0);
+  assert.ok(!(await broker.listTools()).some((s) => s.name === "connection_search"));
+});
 import { EMPTY_FILE_SHA256, withFileLock } from "../../../agent/lib/safe-fs.ts";
 import {
   buildHilbertScope, GUEST_ALLOWED_SKILLS, includeStaticInstructionsForHilbertScope,

@@ -1,0 +1,8 @@
+[Unit]
+Description=Shared memory ceiling for vault transfer and validation
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=64M
+MemoryMax=80M
+MemorySwapMax=0

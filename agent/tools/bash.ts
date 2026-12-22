@@ -652,6 +652,9 @@ export default defineTool({
       ),
   }),
   async execute({ command, cwd, timeoutMs }, ctx) {
+    if (process.env.HILBERT_HUB_MODE === "1") {
+      throw Object.assign(new Error("HUB_EXEC_DISABLED"), { code: "HUB_EXEC_DISABLED" });
+    }
     const timeout = timeoutMs ?? 120_000;
     if (
       !Number.isSafeInteger(timeout) ||

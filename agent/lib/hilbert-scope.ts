@@ -391,7 +391,7 @@ export function resolveTelegramAccess(
     const reg = registryForAdmission(env);
     if (!reg || Object.hasOwn(reg.revokedGroups ?? {}, chatId)) return null;
     if (allowedGroupChatIds(env, reg).has(chatId)) {
-      const colleague = input.botId !== undefined && input.botId !== botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+      const colleague = input.botId !== undefined && input.botId !== primaryBotId(env);
       return buildHilbertScope("group", chatId, userId, env, input.isBot || colleague);
     }
     // Legacy unconfigured installations may admit a message, never factory authority.
@@ -431,8 +431,13 @@ export function isHilbertEnforcementActive(auth: Auth, env = process.env): boole
   });
 }
 
+function primaryBotId(env: NodeJS.ProcessEnv) {
+  if (env.HILBERT_HUB_MODE === "1" && validTelegramBotId(env.HILBERT_PRIMARY_BOT_ID)) return env.HILBERT_PRIMARY_BOT_ID;
+  return botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+}
+
 function isPrimaryBot(p: AuthPrincipal, env: NodeJS.ProcessEnv): boolean {
-  return !("bot_id" in p.attributes) || p.attributes.bot_id === botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+  return !("bot_id" in p.attributes) || p.attributes.bot_id === primaryBotId(env);
 }
 
 // Reconstruct authority and paths from the live registry, never from a claimed role or vault.
@@ -593,6 +598,7 @@ export const SANDBOX_OWNER_ALLOWED_TOOLS = new Set([
   "send_gif",
   "send_voice",
   "ask_question",
+  "todo",
   "load_skill",
 ]);
 
@@ -669,11 +675,21 @@ export function isVerifiedOwnerDmAuth(auth: Auth, env = process.env): boolean {
   return readAttr(auth?.current ?? auth?.initiator, "chat_type") === "private" && isOwnerFactoryActionAuth(auth, env);
 }
 
+// Closed independently of the turn principal. Unknown tools and dynamic MCPs
+// must not inherit the trusted-owner policy, even for unscoped grants.
+export function hubToolAllowed(name: string, env = process.env): boolean {
+  if (env.HILBERT_HUB_MODE !== "1") return true;
+  if (name === "second_brain") return env.SECOND_BRAIN_MCP_URL === "http://127.0.0.1:18743/mcp";
+  if (name === "hq_liaison") return env.HQ_RELAY_URL === "http://127.0.0.1:18742";
+  return name === "ask_question" || name === "todo";
+}
+
 export function isToolAllowedForHilbertScope(
   toolName: string,
   auth: SessionAuthContext | null,
   _channelKind: string,
 ): boolean {
+  if (!hubToolAllowed(toolName)) return false;
   if (toolName === "manage_access") return isVerifiedOwnerDmAuth(auth);
   if (toolName === "hq_liaison") return isOwnerFactoryActionAuth(auth) || isSandboxOwnerDmAuth(auth);
   const audience = resolveDeliveryAudienceFromAuth(auth);

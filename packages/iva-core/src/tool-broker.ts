@@ -1,6 +1,7 @@
 import { withFileLock } from "../../../agent/lib/safe-fs.ts";
 import {
   verifiedScopeBinding,
+  hubToolAllowed,
   isToolAllowedForHilbertScope,
   resolveScopeFromAuth,
 } from "../../../agent/lib/hilbert-scope.ts";
@@ -387,7 +388,7 @@ export class ToolBroker {
   }
 
   registerMcpServer(server: ConnectedMcpServer): void {
-    if (process.env.IVA_DISABLE_CONNECTIONS !== "1") this.mcpServers.set(server.name, server);
+    if (process.env.HILBERT_HUB_MODE !== "1" && process.env.IVA_DISABLE_CONNECTIONS !== "1") this.mcpServers.set(server.name, server);
   }
 
   issueGrant(
@@ -470,7 +471,7 @@ export class ToolBroker {
   ): Promise<CompactToolSpec[]> {
     const compact = options.compact === true;
     const isAllowed = (name: string): boolean =>
-      options.grant?.allowsTool ? options.grant.allowsTool(name) : true;
+      hubToolAllowed(name) && (options.grant?.allowsTool?.(name) ?? true);
     const nativeSkip = options.excludeNativeHostTools
       ? new Set(["bash", "read_file", "write_file", "glob", "grep"])
       : new Set<string>();
@@ -563,6 +564,7 @@ export class ToolBroker {
       if (fitsNameLimit(spec.name) && isAllowed(spec.name)) specs.push(spec);
     }
 
+    if (process.env.HILBERT_HUB_MODE === "1") return specs;
     // Connected MCP tools (telegram-userbot, remote HTTP plugins, etc.).
     // Connections already declared directly to ACP (`excludeConnections`) are omitted
     // to prevent duplicate tool catalogs and eviction of core Iva tools.
@@ -593,6 +595,12 @@ export class ToolBroker {
     const callId = grant.scopeBinding ? execId : (externalCallId ?? execId);
     if (grant.abortController.signal.aborted || !this.grants.has(grant.token)) {
       return { output: { error: "Turn was cancelled" }, isError: true };
+    }
+    // Draft changes take an implicit flock child. Only allow typed GETs here.
+    if (!hubToolAllowed(toolName) || (process.env.HILBERT_HUB_MODE === "1" &&
+        toolName === "hq_liaison" && (!isRecord(rawArgs) ||
+          !(rawArgs.action === "status" || rawArgs.action === "targets" || rawArgs.action === "recent")))) {
+      return { output: { code: "HUB_EXEC_DISABLED", error: "HUB_EXEC_DISABLED" }, isError: true };
     }
     if (grant.allowsTool && !grant.allowsTool(toolName)) {
       return {

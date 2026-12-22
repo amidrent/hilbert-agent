@@ -43,6 +43,20 @@ import {
 } from "./hilbert-behavior.ts";
 import behaviorRulesTool from "../tools/behavior_rules.ts";
 
+test("hub never delegates to a child even for an unscoped owner", async (t) => {
+  const previous = process.env;
+  process.env = { HILBERT_HUB_MODE: "1", HILBERT_SANDBOX_SCOPED_AUTH: "0", OWNER_USER_ID: "1001", HILBERT_PRIMARY_BOT_ID: "123456", HQ_RELAY_URL: "http://127.0.0.1:18742" };
+  t.after(() => { process.env = previous; });
+  const auth = makeAuth(buildHilbertScope("owner", "1001", "1001", process.env), "123456");
+  for (const name of ["bash", "goal", "helper", "colleague", "read_file", "write_file", "second_brain", "unknown"]) {
+    assert.equal(isToolAllowedForHilbertScope(name, auth, "http"), false, name);
+  }
+  process.env.SECOND_BRAIN_MCP_URL = "http://127.0.0.1:18743/mcp";
+  for (const name of ["second_brain", "hq_liaison"]) assert.ok(isToolAllowedForHilbertScope(name, auth, "http"));
+  const bash = (await import("../tools/bash.ts")).default;
+  await assert.rejects(async () => bash.execute({command: "true"}, {} as never), {code: "HUB_EXEC_DISABLED"});
+});
+
 function makeAuth(scope: HilbertScope, botId?: string) {
   const group = scope.role === "group";
   const issuer = group ? `telegram:${scope.chatId}` : "telegram";
@@ -384,6 +398,8 @@ void test("scoped owner allowlist and guest isolation apply to HTTP sessions", (
   assert.equal(isToolAllowedForHilbertScope("bash", sandboxOwner, "http"), false);
   assert.equal(isToolAllowedForHilbertScope("hq_liaison", sandboxOwner, "http"), true);
   assert.equal(isToolAllowedForHilbertScope("hq_liaison", owner, "http"), false);
+  process.env.HILBERT_HUB_MODE = "1";
+  assert.equal(isToolAllowedForHilbertScope("todo", sandboxOwner, "http"), true);
 });
 
 void test("safe fs rejects symlinks, uses atomic replacement and serializes abortable kernel locks", async (t) => {

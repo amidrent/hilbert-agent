@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "production_child_helpers": [],
+  "default": "HUB_EXEC_DISABLED",
+  "broker_routes": {
+    "todo": "in-memory",
+    "ask_question": "turn callback",
+    "second_brain": "loopback HTTP only; no stdio fallback",
+    "hq_liaison": "loopback GET status, targets, recent only; draft locks spawn flock"
+  },
+  "diagnostic": {
+    "binary": "bin/hub-ro-probe",
+    "pin": "release.tar / files.json",
+    "bwrap_sha256": "e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71",
+    "args": [], "memory_max": 33554432, "scratch_bytes": 4194304, "timeout_s": 5
+  }
+}

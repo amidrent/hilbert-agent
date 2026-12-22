@@ -1,0 +1,26 @@
+[Unit]
+Description=Hilbert loopback HQ relay
+After=df-hilbert-bridge.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+Slice=hilbert.slice
+MemoryAccounting=yes
+MemoryHigh=32M
+MemoryMax=48M
+MemorySwapMax=0
+OOMPolicy=stop
+KillMode=control-group
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+WorkingDirectory=%h/projects/hilbert-runtime/current
+UnsetEnvironment=TELEGRAM_BOT_TOKEN HQ_RELAY_TOKEN HQ_RELAY_ALLOW_NON_LOOPBACK DF3_BRIDGE_TOKEN
+ExecStartPre=/usr/bin/env -- %h/projects/hilbert-runtime/current/ops/hilbert/check-prod-env.sh --hub-relay
+ExecStart=/usr/bin/env -- %h/projects/hilbert-runtime/current/bin/hilbert-hq-relay --addr 127.0.0.1:18742 --token-file %h/.config/hilbert-v4/hq-relay.token --ro-token-file %h/.config/hilbert-v4/hq-relay-ro.token --bb-bin %h/.local/bin/bb --state-dir %h/.local/state/hilbert-hq --df3-url http://127.0.0.1:18741 --df3-token-file %h/.config/df3/bridge.token
+
+[Install]
+WantedBy=default.target
