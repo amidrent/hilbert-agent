@@ -18,9 +18,8 @@ static int progress(void *arg) {
  budget *b = arg;
  return millis() >= b->deadline;
 }
-static int check(sqlite3 *db, budget *b, const char *sql, const char *expected) {
- // The offline full-image check scans every page (unlike a search).
- b->deadline = millis() + (strcmp(sql,"PRAGMA integrity_check(1)")==0 ? 45000 : 2000);
+static int check(sqlite3 *db, budget *b, long long budget_ms, const char *sql, const char *expected) {
+ b->deadline = millis() + budget_ms;
  sqlite3_stmt *s = NULL;
  int ok = sqlite3_prepare_v2(db,sql,-1,&s,NULL)==SQLITE_OK;
  if (ok && sqlite3_bind_parameter_count(s))
@@ -43,13 +42,13 @@ static int validate(const char *uri, int fd) {
  int ok = sqlite3_db_readonly(db,"main")==1 &&
    sqlite3_exec(db,"PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA mmap_size=0;"
       "PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;",NULL,NULL,NULL)==SQLITE_OK &&
-   check(db,&b,"PRAGMA user_version","4") &&
-   check(db,&b,"PRAGMA journal_mode","delete") &&
-   check(db,&b,"PRAGMA integrity_check(1)","ok") &&
-   check(db,&b,"SELECT count(*) FROM sqlite_schema WHERE name='sb_fts' AND lower(sql) LIKE '%using fts5%'","1") &&
-   check(db,&b,"SELECT EXISTS(SELECT 1 FROM sb_vectors) OR EXISTS(SELECT 1 FROM sb_items "
+   check(db,&b,2000,"PRAGMA user_version","4") &&
+   check(db,&b,2000,"PRAGMA journal_mode","delete") &&
+   check(db,&b,45000,"PRAGMA integrity_check(1)","ok") &&
+   check(db,&b,2000,"SELECT count(*) FROM sqlite_schema WHERE name='sb_fts' AND lower(sql) LIKE '%using fts5%'","1") &&
+   check(db,&b,20000,"SELECT EXISTS(SELECT 1 FROM sb_vectors) OR EXISTS(SELECT 1 FROM sb_items "
        "WHERE project IS NOT 'shared' OR visibility IS NOT 'public')","0") &&
-   check(db,&b,"SELECT typeof(bm25(sb_fts)) FROM sb_fts JOIN sb_items i ON i.rowid=sb_fts.rowid "
+   check(db,&b,5000,"SELECT typeof(bm25(sb_fts)) FROM sb_fts JOIN sb_items i ON i.rowid=sb_fts.rowid "
        "WHERE sb_fts MATCH ? ORDER BY bm25(sb_fts),i.rowid LIMIT 1","real");
  return sqlite3_close(db)==SQLITE_OK && ok;
 }
