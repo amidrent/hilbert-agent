@@ -1,0 +1,382 @@
+// Authenticated Core loopback model-configuration API for hub-mode Poller.
+//
+// In split-env deployments the Poller only owns Telegram tokens/allowlist in
+// `poll.env`; `hilbert.env` (Core's IVA_ENV_FILE) is the single source of truth
+// for MODEL_PROVIDER, *_MODEL, *_API_KEY, CUSTOM_BASE_URL, HELPER_MODEL and
+// THINKING_EFFORT. This route lets the Poller read/verify/save that config without
+// ever touching `poll.env` or receiving raw secrets back.
+//
+// Secret-free response invariant: responses carry only `hasKey: boolean`, never an
+// API key, bearer token, or raw `.env` dump; error messages never echo submitted keys.
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { verifyTelegramRequest } from "eve/channels/telegram";
+import {
+  buildModelConfigView,
+  checkHttpProviderKey,
+  fetchHttpModelOptions,
+  HUB_ALLOWED_PROVIDERS,
+  isBannedModel,
+  isHubAllowedProvider,
+  isValidHttpsBaseUrl,
+  ModelConfigError,
+  MODEL_PROVIDER_META,
+  parseEnvText,
+  readEnvValues,
+  upsertEnv,
+  validateHttpModelSelection,
+  type EnvValues,
+  type ModelConfigView,
+  type ModelProviderId,
+} from "../../packages/model-config/index.ts";
+
+export const TELEGRAM_MODEL_CONFIG_ROUTE =
+  "/eve/v1/telegram/model-config";
+
+const CANONICAL_EFFORTS = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+function coreEnvPath(): string {
+  const configured = process.env.IVA_ENV_FILE?.trim();
+  return resolve(process.cwd(), configured || ".env");
+}
+
+function isHubMode(): boolean {
+  return process.env.HILBERT_HUB_MODE === "1";
+}
+
+function parseProcessEnv(): EnvValues {
+  const env: EnvValues = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === "string") env[key] = value;
+  }
+  return env;
+}
+
+async function readCoreEnv(path: string): Promise<EnvValues> {
+  if (existsSync(path)) return readEnvValues(path);
+  // Fallback only when the env file does not exist (unit tests / local runs).
+  return parseProcessEnv();
+}
+
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+): Response {
+  return Response.json(
+    { ok: false, code, message, status },
+    { status },
+  );
+}
+
+function badRequest(code: string, message: string): never {
+  throw new ModelConfigError(code, message, { status: 400 });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertProvider(
+  raw: unknown,
+  hubMode: boolean,
+): ModelProviderId {
+  if (typeof raw !== "string" || !raw)
+    badRequest("invalid_request", "provider is required");
+  if (hubMode && !isHubAllowedProvider(raw))
+    badRequest(
+      "disallowed_provider",
+      `provider must be one of: ${HUB_ALLOWED_PROVIDERS.join(", ")}`,
+    );
+  if (!Object.hasOwn(MODEL_PROVIDER_META, raw))
+    badRequest("unsupported_provider", "unknown provider");
+  if (!["opencode", "openrouter", "custom"].includes(raw))
+    badRequest("unsupported_provider", "provider is not an HTTP provider");
+  return raw as ModelProviderId;
+}
+
+function assertKey(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim().length === 0)
+    badRequest("invalid_request", "key is required");
+  return raw;
+}
+
+function optionalString(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string")
+    badRequest("invalid_request", `${field} must be a string`);
+  return value;
+}
+
+function normalizeBase(provider: ModelProviderId, base: string | undefined) {
+  if (provider !== "custom") return undefined;
+  if (!base || !base.trim()) return undefined;
+  return base.trim().replace(/\/+$/u, "");
+}
+
+function normalizeEffort(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string")
+    badRequest("invalid_request", "effort must be a string or null");
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (!CANONICAL_EFFORTS.has(trimmed))
+    badRequest("invalid_effort", "invalid THINKING_EFFORT");
+  return trimmed;
+}
+
+function normalizeModel(provider: ModelProviderId, model: string): string {
+  const trimmed = model.trim();
+  if (isBannedModel(trimmed))
+    badRequest("banned_model", "model is banned (D-150)");
+  return provider === "opencode"
+    ? trimmed.replace(/^opencode-go\//u, "")
+    : trimmed;
+}
+
+async function handleGet(
+  envPath: string,
+  hubMode: boolean,
+): Promise<Response> {
+  const env = await readCoreEnv(envPath);
+  const config: ModelConfigView = buildModelConfigView(env, { hubMode });
+  return Response.json({ ok: true, config });
+}
+
+async function handleListModels(
+  body: Record<string, unknown>,
+  env: EnvValues,
+  hubMode: boolean,
+): Promise<Response> {
+  const provider = assertProvider(body.provider, hubMode);
+  const requestKey = optionalString(body.key, "key");
+  const requestBase = optionalString(body.base, "base");
+  const meta = MODEL_PROVIDER_META[provider];
+  const key =
+    requestKey !== undefined
+      ? requestKey
+      : meta.keyVar
+        ? env[meta.keyVar]
+        : undefined;
+  const base = normalizeBase(
+    provider,
+    requestBase !== undefined ? requestBase : meta.baseVar ? env[meta.baseVar] : undefined,
+  );
+  if (provider === "custom" && hubMode) {
+    if (!base || !isValidHttpsBaseUrl(base))
+      badRequest("invalid_base", "custom provider requires a valid https:// base");
+  }
+  if (provider === "custom" && !base)
+    badRequest("base_missing", "CUSTOM_BASE_URL is not set");
+  const models = (
+    await fetchHttpModelOptions(provider, {
+      ...(key === undefined ? {} : { key }),
+      ...(base === undefined ? {} : { base }),
+    })
+  ).filter((option) => !isBannedModel(option.id));
+  return Response.json({ ok: true, models });
+}
+
+async function handleCheckKey(
+  body: Record<string, unknown>,
+  env: EnvValues,
+  hubMode: boolean,
+): Promise<Response> {
+  const provider = assertProvider(body.provider, hubMode);
+  const key = assertKey(body.key);
+  const requestBase = optionalString(body.base, "base");
+  const meta = MODEL_PROVIDER_META[provider];
+  const base = normalizeBase(
+    provider,
+    requestBase !== undefined ? requestBase : meta.baseVar ? env[meta.baseVar] : undefined,
+  );
+  if (provider === "custom" && hubMode) {
+    if (!base || !isValidHttpsBaseUrl(base))
+      badRequest("invalid_base", "custom provider requires a valid https:// base");
+  }
+  if (provider === "custom" && !base)
+    badRequest("base_missing", "CUSTOM_BASE_URL is not set");
+  await checkHttpProviderKey(provider, key, {
+    ...(base === undefined ? {} : { base }),
+  });
+  return Response.json({ ok: true });
+}
+
+async function handleSave(
+  body: Record<string, unknown>,
+  envPath: string,
+  hubMode: boolean,
+): Promise<Response> {
+  const flow = body.flow;
+  if (flow !== "model" && flow !== "think")
+    badRequest("invalid_request", 'flow must be "model" or "think"');
+  const provider = assertProvider(body.provider, hubMode);
+  if (typeof body.model !== "string" || !body.model.trim())
+    badRequest("invalid_request", "model is required");
+  const model = normalizeModel(provider, body.model);
+  const env = await readCoreEnv(envPath);
+
+  const meta = MODEL_PROVIDER_META[provider];
+  const previousProvider = (env.MODEL_PROVIDER ?? "").trim();
+  const providerChanged = previousProvider !== provider;
+
+  const dropKey =
+    body.dropKey === undefined
+      ? false
+      : typeof body.dropKey === "boolean"
+        ? body.dropKey
+        : badRequest("invalid_request", "dropKey must be a boolean");
+  const helperSame =
+    body.helperSame === undefined
+      ? false
+      : typeof body.helperSame === "boolean"
+        ? body.helperSame
+        : badRequest("invalid_request", "helperSame must be a boolean");
+  if (body.helperModel !== undefined && body.helperModel !== null && typeof body.helperModel !== "string")
+    badRequest("invalid_request", "helperModel must be a string or null");
+  const requestKey = optionalString(body.key, "key");
+  const requestBase = optionalString(body.base, "base");
+
+  const hasNewKey = requestKey !== undefined && requestKey.length > 0;
+  const existingKey = meta.keyVar ? env[meta.keyVar] : undefined;
+  const effectiveKey = dropKey
+    ? undefined
+    : hasNewKey
+      ? requestKey
+      : existingKey;
+  const base = normalizeBase(
+    provider,
+    requestBase !== undefined
+      ? requestBase
+      : meta.baseVar
+        ? env[meta.baseVar]
+        : undefined,
+  );
+
+  if (flow === "model" && provider === "custom" && hubMode) {
+    if (!base || !isValidHttpsBaseUrl(base))
+      badRequest("invalid_base", "custom provider requires a valid https:// base");
+    if (!effectiveKey || !effectiveKey.trim())
+      badRequest("missing_key", "custom provider requires CUSTOM_API_KEY");
+  }
+  if (flow === "model" && provider === "custom" && !base)
+    badRequest("base_missing", "CUSTOM_BASE_URL is not set");
+
+  const opencodeProtocol = env.OPENCODE_PROTOCOL;
+  if (flow === "model") {
+    await validateHttpModelSelection(
+      {
+        provider,
+        model,
+        ...(effectiveKey === undefined ? {} : { key: effectiveKey }),
+        ...(base === undefined ? {} : { base }),
+        ...(opencodeProtocol === undefined ? {} : { opencodeProtocol }),
+      },
+    );
+  }
+
+  const updates: Record<string, string | null> = {};
+  if (flow === "think") {
+    updates.THINKING_EFFORT = normalizeEffort(body.effort);
+  } else {
+    updates.MODEL_PROVIDER = provider;
+    updates[meta.modelVar] = model;
+    if (Object.hasOwn(body, "effort"))
+      updates.THINKING_EFFORT = normalizeEffort(body.effort);
+
+    const helperProvided =
+      body.helperModel !== undefined && body.helperModel !== null;
+    const helperValue =
+      typeof body.helperModel === "string" ? body.helperModel.trim() : "";
+    if (helperValue && isBannedModel(helperValue))
+      badRequest("banned_model", "helper model is banned (D-150)");
+    if (
+      helperSame ||
+      body.helperModel === null ||
+      (typeof body.helperModel === "string" && helperValue === "")
+    ) {
+      updates.HELPER_MODEL = null;
+    } else if (helperProvided && helperValue) {
+      await validateHttpModelSelection(
+        {
+          provider,
+          model: helperValue,
+          ...(effectiveKey === undefined ? {} : { key: effectiveKey }),
+          ...(base === undefined ? {} : { base }),
+          ...(opencodeProtocol === undefined ? {} : { opencodeProtocol }),
+        },
+      );
+      updates.HELPER_MODEL = helperValue;
+    } else if (providerChanged) {
+      updates.HELPER_MODEL = null;
+    }
+
+    if (meta.baseVar && provider === "custom" && base)
+      updates[meta.baseVar] = base;
+    if (meta.keyVar) {
+      if (dropKey) updates[meta.keyVar] = null;
+      else if (hasNewKey) updates[meta.keyVar] = requestKey;
+    }
+  }
+
+  await upsertEnv(envPath, updates);
+  const freshEnv = existsSync(envPath)
+    ? await readEnvValues(envPath)
+    : parseEnvText("");
+  const config = buildModelConfigView(freshEnv, { hubMode });
+  return Response.json({ ok: true, config });
+}
+
+export async function handleTelegramModelConfigRequest(
+  req: Request,
+  secretToken?: string,
+): Promise<Response> {
+  let raw: string;
+  try {
+    raw = await verifyTelegramRequest(req, { secretToken });
+  } catch {
+    return errorResponse(401, "unauthorized", "unauthorized");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return errorResponse(400, "invalid_json", "invalid JSON");
+  }
+  if (!isRecord(parsed))
+    return errorResponse(400, "invalid_request", "body must be an object");
+  const hubMode = isHubMode();
+  const envPath = coreEnvPath();
+  try {
+    const action = parsed.action;
+    if (action === "get") return await handleGet(envPath, hubMode);
+    const env = await readCoreEnv(envPath);
+    if (action === "list-models")
+      return await handleListModels(parsed, env, hubMode);
+    if (action === "check-key")
+      return await handleCheckKey(parsed, env, hubMode);
+    if (action === "save") {
+      // Re-read through the file-only path: the fallback process.env snapshot is
+      // only for a missing file and must not resurrect deleted keys after a save.
+      return await handleSave(parsed, envPath, hubMode);
+    }
+    return errorResponse(400, "invalid_action", "unknown action");
+  } catch (error) {
+    if (error instanceof ModelConfigError) {
+      const status = error.status ?? 500;
+      return errorResponse(status, error.code, error.message);
+    }
+    // Keep unexpected failures secret-free: never echo raw error bodies or keys.
+    return errorResponse(500, "internal_error", "unexpected model-config error");
+  }
+}

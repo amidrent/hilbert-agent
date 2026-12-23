@@ -36,7 +36,21 @@ import {
   ANTIGRAVITY_DEFAULT_HELPER_MODEL,
   ANTIGRAVITY_INSTALL_HINT,
   ANTIGRAVITY_LOGIN_HINT,
+  resolveAntigravity,
 } from "../../packages/antigravity-command/index.ts";
+import {
+  HUB_ALLOWED_PROVIDERS,
+  isHubAllowedProvider,
+  isValidHttpsBaseUrl,
+} from "../../packages/model-config/index.ts";
+import {
+  checkCoreProviderKey,
+  getCoreModelConfig,
+  isHubMode,
+  listCoreModels,
+  ModelConfigClientError,
+  saveCoreModelConfig,
+} from "./model-config-client.ts";
 import { runDeviceCodeLogin } from "../lib/codex-oauth.ts";
 import { compactNumber, modelSummary } from "../lib/model-summary.ts";
 import { getLang, tr } from "#lib/i18n.ts";
@@ -98,9 +112,72 @@ type WizardState = TelegramFlowState & {
   plan?: string | null;
   reenterKey?: string | null;
   helperModel?: boolean;
+  /** Cached Core model-config view (hub mode) — never reloaded from poll.env. */
+  coreConfig?: CoreModelConfig | null;
   /** Активная сессия `agy acp --login`, запущенная кнопкой «Войти в Google». */
   authHandle?: AntigravityAuthHandle | null;
 };
+type CoreProviderView = {
+  id: string;
+  label: string;
+  auth: string;
+  hasKey: boolean;
+  base?: string;
+  baseVar?: string | null;
+  keyVar?: string | null;
+  modelVar?: string;
+};
+type CoreModelConfig = {
+  hubMode?: boolean;
+  provider: string;
+  providerIsValid: boolean;
+  providerLabel: string;
+  providerDisplayName?: string;
+  model: string;
+  helperModel: string | null;
+  effort: string | null;
+  contextWindow?: number;
+  adjustableThinking: boolean;
+  line?: string;
+  availableProviders?: CoreProviderView[];
+  searchProvider?: string;
+  searchHasKey?: boolean;
+};
+function normalizeCoreConfig(raw: Record<string, unknown>): CoreModelConfig {
+  const config = raw as unknown as CoreModelConfig;
+  return {
+    ...config,
+    provider: typeof config.provider === "string" ? config.provider : "opencode",
+    providerIsValid: config.providerIsValid !== false,
+    providerLabel:
+      typeof config.providerLabel === "string"
+        ? config.providerLabel
+        : typeof config.provider === "string"
+          ? config.provider
+          : "opencode",
+    model: typeof config.model === "string" ? config.model : "?",
+    helperModel:
+      typeof config.helperModel === "string" && config.helperModel.trim()
+        ? config.helperModel.trim()
+        : null,
+    effort: typeof config.effort === "string" ? config.effort : null,
+    adjustableThinking: config.adjustableThinking === true,
+    availableProviders: Array.isArray(config.availableProviders)
+      ? config.availableProviders
+      : [],
+  };
+}
+function displayHelperModel(
+  provider: string,
+  raw: string | null | undefined,
+): string {
+  const value = (raw ?? "").trim();
+  if (value) return value;
+  if (provider === "claude") return "claude-sonnet-5-5";
+  if (provider === "antigravity") return ANTIGRAVITY_DEFAULT_HELPER_MODEL;
+  return tr("same as Iva", "как у Ивы");
+}
+
 type WizardRequestResult<T> =
   | { stale: true; ok?: false; value?: never; error?: never }
   | { stale?: false; ok: true; value: T; error?: never }
@@ -315,24 +392,43 @@ function helperModelLabel(provider: string, env: NodeJS.ProcessEnv) {
 }
 export async function currentConfig({
   readEnv = () => readEnvFresh(ENV_PATH),
+  getCore = getCoreModelConfig,
+}: {
+  readEnv?: () => Promise<Record<string, string | undefined>>;
+  getCore?: () => Promise<Record<string, unknown>>;
 } = {}) {
+  if (isHubMode()) {
+    const config = normalizeCoreConfig(await getCore());
+    return {
+      ...config,
+      helperModelId: config.helperModel,
+      helperModelDisplay: displayHelperModel(
+        config.provider,
+        config.helperModel,
+      ),
+    };
+  }
   const env = await readEnv();
-  const configured = env.MODEL_PROVIDER ?? "ollama";
+  const configured = env.MODEL_PROVIDER ?? "opencode";
   const valid = Boolean(catalogProvider(configured));
-  const provider = valid ? configured : "ollama";
+  const provider = valid ? configured : "opencode";
   const adjustableThinking = thinkingAvailable(provider, env);
+  const helperDisplay = helperModelLabel(provider, env);
+  const helperRaw = (env.HELPER_MODEL ?? "").trim() || null;
   return {
     provider,
     providerIsValid: valid,
     adjustableThinking,
     // Что реально стоит в .env. На неизвестном имени агент не стартует вовсе, и назвать
-    // его «ollama» в строке «Сейчас…» значило бы спрятать причину, ради которой визард
+    // его «opencode» в строке «Сейчас…» значило бы спрятать причину, ради которой визард
     // и открыли. Экраны после сохранения показывают уже записанное имя, оно валидно.
     providerLabel: valid ? provider : `invalid (${configured})`,
     // Модель — тем же правилом, что у Статуса и рантайма. У невалидного провайдера модели
-    // нет: показать OLLAMA_MODEL значило бы назвать модель, к которой никто не пойдёт.
+    // нет: показать чужую переменную значило бы назвать модель, к которой никто не пойдёт.
     model: catalogModel(configured, env) ?? "?",
-    helperModel: helperModelLabel(provider, env),
+    helperModel: helperDisplay,
+    helperModelId: helperRaw,
+    helperModelDisplay: helperDisplay,
     effort: adjustableThinking ? (env.THINKING_EFFORT ?? "").toLowerCase() : "",
   };
 }
@@ -507,14 +603,26 @@ async function handleModelCmd(
   from: FlowId,
   { msgId }: { msgId?: number } = {},
 ) {
-  const { providerLabel, model, effort, helperModel } = await currentConfig();
+  const config = await currentConfig();
+  const { providerLabel, model, effort } = config;
+  const helperModel =
+    "helperModelDisplay" in config && typeof config.helperModelDisplay === "string"
+      ? config.helperModelDisplay
+      : displayHelperModel(
+          config.provider,
+          typeof config.helperModel === "string" || config.helperModel === null
+            ? config.helperModel
+            : null,
+        );
   const st = newWizard(chatId, from, "model");
+  if (isHubMode()) st.coreConfig = normalizeCoreConfig(config);
   st.msgId = msgId ?? null;
   st.step = "intro";
   const text = modelIntroMarkdown({
     providerLabel,
     model,
-    effort,
+    effort:
+      typeof effort === "string" && effort.length > 0 ? effort : null,
     helperModel,
   });
   return wizScreen(st, text);
@@ -531,15 +639,20 @@ async function handleThinkCmd(
     readEnv?: () => Promise<Record<string, string>>;
   } = {},
 ) {
+  const config = await currentConfig(readEnv ? { readEnv } : {});
   const {
     provider,
     providerIsValid,
     providerLabel,
     model,
-    effort,
     adjustableThinking,
-  } = await currentConfig(readEnv ? { readEnv } : {});
+  } = config;
+  const effort =
+    typeof config.effort === "string" && config.effort.length > 0
+      ? config.effort
+      : null;
   const st = newWizard(chatId, from, "think");
+  if (isHubMode()) st.coreConfig = normalizeCoreConfig(config);
   st.provider = provider;
   st.model = model;
   st.msgId = msgId ?? null;
@@ -557,7 +670,8 @@ async function handleThinkCmd(
       ),
     );
   const cat = CATALOG[provider];
-  const env = await readEnvValues(ENV_PATH);
+  const hub = isHubMode();
+  const env = hub ? null : await readEnvValues(ENV_PATH);
   st.step = "loading";
   const loadingShown = await wizScreen(
     st,
@@ -572,9 +686,11 @@ async function handleThinkCmd(
   );
   if (!wizardIsCurrent(st)) return loadingShown;
   const loaded = await runWizardRequest(st, () =>
-    fetchModelOptions(provider, cat.keyVar ? env[cat.keyVar] : undefined, {
-      dataDir: DATA_DIR_ABS,
-    }),
+    hub
+      ? listCoreModels(provider)
+      : fetchModelOptions(provider, cat?.keyVar ? env?.[cat.keyVar] : undefined, {
+          dataDir: DATA_DIR_ABS,
+        }),
   );
   const options = await resolveThinkCatalogLoad(st, loaded);
   if (options === null) return loadingShown;
@@ -658,11 +774,39 @@ export async function resolveThinkCatalogLoad(
 
 async function showProviderScreen(st: WizardState) {
   st.step = "provider";
+  let providerButtons: RichButton[];
+  if (isHubMode()) {
+    let config: CoreModelConfig;
+    try {
+      config = normalizeCoreConfig(
+        st.coreConfig ??
+          ((await currentConfig()) as unknown as Record<string, unknown>),
+      );
+      st.coreConfig = config;
+    } catch (error) {
+      return endWizard(
+        st,
+        [
+          `# ${tr("🧠 Model", "🧠 Модель")}`,
+          tr(
+            `Couldn't read the model configuration from Core: ${escapeRichText(errorReason(error) || "model-config unavailable")}. Try /model again in a moment.`,
+            `Не удалось прочитать конфигурацию модели из ядра: ${escapeRichText(errorReason(error) || "model-config недоступен")}. Попробуй /model ещё раз чуть позже.`,
+          ),
+          menuLine(),
+        ].join("\n\n"),
+      );
+    }
+    providerButtons = (config.availableProviders ?? []).map((provider) =>
+      button(provider.label, `iva_model:prov:${provider.id}`),
+    );
+  } else {
+    providerButtons = Object.entries(CATALOG).map(([id, c]) =>
+      button(c.label, `iva_model:prov:${id}`),
+    );
+  }
   const lines = [
     `# ${tr("🧠 Model", "🧠 Модель")}`,
-    ...Object.entries(CATALOG).map(([id, c]) =>
-      button(c.label, `iva_model:prov:${id}`),
-    ),
+    ...providerButtons,
     cancelLine(),
   ];
   return wizScreen(st, lines.join("\n\n"));
@@ -716,7 +860,23 @@ function askModelId(st: WizardState, reason?: string) {
   return wizScreen(st, lines.join("\n\n"));
 }
 
+function hubRejectionScreen(st: WizardState, provider: string) {
+  return endWizard(
+    st,
+    [
+      `# ${tr("🧠 Model", "🧠 Модель")}`,
+      tr(
+        `Provider ${escapeRichText(provider)} is unavailable in hub mode. Choose one of: ${HUB_ALLOWED_PROVIDERS.join(", ")}.`,
+        `Провайдер ${escapeRichText(provider)} недоступен в режиме хаба. Выбери один из: ${HUB_ALLOWED_PROVIDERS.join(", ")}.`,
+      ),
+      menuLine(),
+    ].join("\n\n"),
+  );
+}
+
 async function pickProvider(st: WizardState, provider: string) {
+  if (isHubMode() && !isHubAllowedProvider(provider))
+    return hubRejectionScreen(st, provider);
   st.provider = provider;
   st.pendingKey = null;
   st.pendingBase = null;
@@ -743,6 +903,37 @@ async function pickProvider(st: WizardState, provider: string) {
     if (!auth.ok) return startCodexLogin(st);
     return showModelScreen(st);
   }
+  if (isHubMode()) {
+    let config: CoreModelConfig;
+    try {
+      config = normalizeCoreConfig(
+        (await currentConfig()) as unknown as Record<string, unknown>,
+      );
+      st.coreConfig = config;
+    } catch (error) {
+      return endWizard(
+        st,
+        [
+          `# ${tr("🧠 Model", "🧠 Модель")}`,
+          tr(
+            `Couldn't read the model configuration from Core: ${escapeRichText(errorReason(error) || "model-config unavailable")}. Try /model again in a moment.`,
+            `Не удалось прочитать конфигурацию модели из ядра: ${escapeRichText(errorReason(error) || "model-config недоступен")}. Попробуй /model ещё раз чуть позже.`,
+          ),
+          menuLine(),
+        ].join("\n\n"),
+      );
+    }
+    if (!wizardIsCurrent(st)) return false;
+    if (cat.baseVar) {
+      const current = config.availableProviders?.find(
+        (entry) => entry.id === provider,
+      );
+      const existingBase = current?.base ?? null;
+      st.pendingBase = null;
+      if (!existingBase) return askBaseUrl(st, undefined);
+    }
+    return askKeyOrShowModels(st, {}, config);
+  }
   const env = await readEnvValues(ENV_PATH);
   if (!wizardIsCurrent(st)) return false;
   // Адрес спрашиваем ПЕРВЫМ: без него ни ключ проверить, ни каталог моделей спросить.
@@ -759,10 +950,22 @@ async function pickProvider(st: WizardState, provider: string) {
  * для сервера и кнопку «Проверить снова», а не спрашивает ключ, которого не существует.
  */
 async function pickCliProvider(st: WizardState, cat: ProviderCatalogEntry) {
-  st.step = "loading";
   const env = await readEnvValues(ENV_PATH);
   if (!wizardIsCurrent(st)) return false;
   const isAntigravity = st.provider === "antigravity";
+  const childEnv = { ...process.env, ...env };
+  if (isAntigravity && resolveAntigravity(childEnv) === null) {
+    // Fail fast: no agy binary on PATH means no handshake to wait for (avoids a hang).
+    return showCliStatusScreen(st, {
+      installed: false,
+      loggedIn: false,
+      plan: "",
+      conflict: null,
+      ready: false,
+      hint: `${ANTIGRAVITY_INSTALL_HINT}; ${ANTIGRAVITY_LOGIN_HINT}`,
+    });
+  }
+  st.step = "loading";
   const loadingShown = await wizScreen(
     st,
     [
@@ -779,7 +982,7 @@ async function pickCliProvider(st: WizardState, cat: ProviderCatalogEntry) {
   if (!wizardIsCurrent(st)) return loadingShown;
   if (isAntigravity) {
     const checked = await runWizardRequest(st, () =>
-      antigravityStatus({ ...process.env, ...env }),
+      antigravityStatus(childEnv),
     );
     if (checked.stale) return loadingShown;
     if (!checked.ok || !checked.value.ready) {
@@ -800,9 +1003,7 @@ async function pickCliProvider(st: WizardState, cat: ProviderCatalogEntry) {
   }
   // PATH берём у процесса, остальное — из свежего .env: CLAUDE_COMMAND могли вписать
   // только что, а сервис читает файл при старте.
-  const checked = await runWizardRequest(st, () =>
-    claudeStatus({ ...process.env, ...env }),
-  );
+  const checked = await runWizardRequest(st, () => claudeStatus(childEnv));
   if (checked.stale) return loadingShown;
   if (!checked.ok || !checked.value.ready)
     return showCliStatusScreen(st, checked.ok ? checked.value : noClaude());
@@ -847,6 +1048,19 @@ async function showCliStatusScreen(st: WizardState, status: ClaudeStatus) {
 
 /** Запуск интерактивного входа `agy acp --login` прямо из /model → Antigravity. */
 async function onWizardLogin(st: WizardState): Promise<boolean> {
+  if (isHubMode()) {
+    return endWizard(
+      st,
+      [
+        `# ${tr("🔑 Sign in to Google", "🔑 Войти в Google")}`,
+        tr(
+          "CLI sign-in is unavailable in hub mode. Choose OpenCode Go, OpenRouter or Custom API via /model.",
+          "Вход через CLI недоступен в режиме хаба. Выбери OpenCode Go, OpenRouter или Custom API через /model.",
+        ),
+        menuLine(),
+      ].join("\n\n"),
+    );
+  }
   if (st.provider !== "antigravity") return false;
   if (!isPrivateChat(st)) return refuseSecretInGroup(st);
   st.authHandle?.cancel();
@@ -913,6 +1127,19 @@ async function handleAntigravityAuthText(
     chat_id: chatId,
     message_id: msg.message_id,
   });
+  if (isHubMode()) {
+    return endWizard(
+      st,
+      [
+        `# ${wizardHead(st.flow)}`,
+        tr(
+          "CLI sign-in is unavailable in hub mode. Choose OpenCode Go, OpenRouter or Custom API via /model.",
+          "Вход через CLI недоступен в режиме хаба. Выбери OpenCode Go, OpenRouter или Custom API через /model.",
+        ),
+        menuLine(),
+      ].join("\n\n"),
+    );
+  }
   if (!wizardIsCurrent(st)) return true;
   const handle = st.authHandle;
   st.authHandle = null;
@@ -979,6 +1206,29 @@ const noClaude = (): ClaudeStatus => ({
 
 // Продолжение после введённого адреса: тот же порядок шагов, что и в pickProvider.
 async function pickProviderAfterBase(st: WizardState) {
+  if (isHubMode()) {
+    let config: CoreModelConfig;
+    try {
+      config = normalizeCoreConfig(
+        (await currentConfig()) as unknown as Record<string, unknown>,
+      );
+      st.coreConfig = config;
+    } catch (error) {
+      return endWizard(
+        st,
+        [
+          `# ${tr("🧠 Model", "🧠 Модель")}`,
+          tr(
+            `Couldn't read the model configuration from Core: ${escapeRichText(errorReason(error) || "model-config unavailable")}. Try /model again in a moment.`,
+            `Не удалось прочитать конфигурацию модели из ядра: ${escapeRichText(errorReason(error) || "model-config недоступен")}. Попробуй /model ещё раз чуть позже.`,
+          ),
+          menuLine(),
+        ].join("\n\n"),
+      );
+    }
+    if (!wizardIsCurrent(st)) return false;
+    return askKeyOrShowModels(st, {}, config);
+  }
   const env = await readEnvValues(ENV_PATH);
   if (!wizardIsCurrent(st)) return false;
   return askKeyOrShowModels(st, env);
@@ -987,9 +1237,17 @@ async function pickProviderAfterBase(st: WizardState) {
 async function askKeyOrShowModels(
   st: WizardState,
   env: Record<string, string>,
+  coreConfig?: CoreModelConfig,
 ) {
   const cat = CATALOG[st.provider];
-  if (!cat.keyVar || !env[cat.keyVar] || st.reenterKey === st.provider) {
+  const hasKey = coreConfig
+    ? Boolean(
+        coreConfig.availableProviders?.find(
+          (provider) => provider.id === st.provider,
+        )?.hasKey,
+      )
+    : Boolean(cat.keyVar && env[cat.keyVar]);
+  if (!cat.keyVar || !hasKey || st.reenterKey === st.provider) {
     st.reenterKey = null;
     // В группе ключ вводить нельзя (его не удалить) — отказ до установки awaitText.
     if (!isPrivateChat(st)) return refuseSecretInGroup(st);
@@ -1018,6 +1276,24 @@ async function askKeyOrShowModels(
 
 function loadWizardModels(st: WizardState, env: Record<string, string>) {
   const cat = CATALOG[st.provider];
+  if (isHubMode()) {
+    const base = cat.baseVar
+      ? (st.pendingBase ??
+        st.coreConfig?.availableProviders?.find(
+          (provider) => provider.id === st.provider,
+        )?.base)
+      : undefined;
+    return runWizardRequest(st, () =>
+      listCoreModels(st.provider, {
+        ...(st.dropKey
+          ? { key: "" }
+          : st.pendingKey
+            ? { key: st.pendingKey }
+            : {}),
+        ...(base ? { base } : {}),
+      }),
+    );
+  }
   const base = cat.baseVar
     ? (st.pendingBase ?? providerBase(cat, env))
     : undefined;
@@ -1033,6 +1309,7 @@ function turnModelOptions(
   st: WizardState,
   options: ModelOption[],
   env: Record<string, string>,
+  currentOverride?: string,
 ) {
   const responses =
     st.provider === "opencode" &&
@@ -1043,13 +1320,42 @@ function turnModelOptions(
   return wizardModelOptions(
     st.provider,
     candidates,
-    env[CATALOG[st.provider].modelVar],
+    currentOverride ?? env[CATALOG[st.provider].modelVar],
   );
 }
 
 async function showModelScreen(st: WizardState) {
   const cat = CATALOG[st.provider];
-  const env = await readEnvValues(ENV_PATH);
+  const hub = isHubMode();
+  let env: Record<string, string>;
+  let current: string | undefined;
+  if (hub) {
+    let config: CoreModelConfig;
+    try {
+      config = normalizeCoreConfig(
+        st.coreConfig ??
+          ((await currentConfig()) as unknown as Record<string, unknown>),
+      );
+      st.coreConfig = config;
+    } catch (error) {
+      return endWizard(
+        st,
+        [
+          `# ${tr("🧠 Model", "🧠 Модель")}`,
+          tr(
+            `Couldn't read the model configuration from Core: ${escapeRichText(errorReason(error) || "model-config unavailable")}. Try /model again in a moment.`,
+            `Не удалось прочитать конфигурацию модели из ядра: ${escapeRichText(errorReason(error) || "model-config недоступен")}. Попробуй /model ещё раз чуть позже.`,
+          ),
+          menuLine(),
+        ].join("\n\n"),
+      );
+    }
+    env = { OPENCODE_PROTOCOL: "chat-completions" };
+    current = config.model;
+  } else {
+    env = await readEnvValues(ENV_PATH) as Record<string, string>;
+    current = env[cat.modelVar];
+  }
   if (!wizardIsCurrent(st)) return false;
   st.step = "loading";
   const loadingShown = await wizScreen(
@@ -1073,8 +1379,12 @@ async function showModelScreen(st: WizardState) {
       return askModelId(st, errorReason(loaded.error));
     return showModelValidationError(st, loaded.error);
   }
-  const current = env[cat.modelVar];
-  st.modelOptions = turnModelOptions(st, loaded.value, env);
+  st.modelOptions = turnModelOptions(
+    st,
+    loaded.value,
+    env,
+    hub ? current : undefined,
+  );
   st.step = "models";
   const lines = [
     `# ${tr("🧠 Model", "🧠 Модель")} · ${escapeRichText(cat.label)}`,
@@ -1247,9 +1557,24 @@ async function handleWizardText(
     );
     return true;
   }
-  const checked = await runWizardRequest(st, () =>
-    checkKey(st.provider, key, st.pendingBase ?? undefined),
-  );
+  const checked = await runWizardRequest(st, async () => {
+    if (isHubMode()) {
+      try {
+        await checkCoreProviderKey(st.provider, key, {
+          ...(st.pendingBase ? { base: st.pendingBase } : {}),
+        });
+        return null;
+      } catch (error) {
+        if (
+          error instanceof ModelConfigClientError &&
+          error.code === "auth_rejected"
+        )
+          return error.message;
+        throw error;
+      }
+    }
+    return checkKey(st.provider, key, st.pendingBase ?? undefined);
+  });
   if (checked.stale) return true;
   if (!checked.ok) {
     await endWizard(
@@ -1295,7 +1620,8 @@ async function handleBaseUrlText(
   st: WizardState,
 ) {
   const base = normalizeBaseUrl(msg.text);
-  if (!base) {
+  const hubRequiresHttps = isHubMode() && !isValidHttpsBaseUrl(base ?? "");
+  if (!base || hubRequiresHttps) {
     await wizScreen(
       st,
       [
@@ -1373,13 +1699,20 @@ async function handleModelIdText(
 
 function wizardSelection(st: WizardState, env: Record<string, string>) {
   const cat = CATALOG[st.provider];
+  const core = st.coreConfig;
   const key = cat.keyVar
     ? st.dropKey
       ? undefined
-      : (st.pendingKey ?? env[cat.keyVar])
+      : (st.pendingKey ??
+        (core
+          ? undefined
+          : env[cat.keyVar]))
     : undefined;
   const base = cat.baseVar
-    ? (st.pendingBase ?? providerBase(cat, env))
+    ? (st.pendingBase ??
+      (core
+        ? core.availableProviders?.find((p) => p.id === st.provider)?.base
+        : providerBase(cat, env)))
     : undefined;
   return {
     provider: st.provider,
@@ -1409,8 +1742,10 @@ function wizardUpdates(
   if (st.flow !== "model") return updates;
   const cat = CATALOG[st.provider];
   updates.MODEL_PROVIDER = st.provider;
-  if (st.provider !== (env.MODEL_PROVIDER ?? "ollama"))
-    updates.HELPER_MODEL = null;
+  const previousProvider = st.coreConfig
+    ? st.coreConfig.provider
+    : (env.MODEL_PROVIDER ?? "opencode");
+  if (st.provider !== previousProvider) updates.HELPER_MODEL = null;
   Object.assign(updates, wizardModelUpdates(st));
   if (cat.baseVar && st.pendingBase) updates[cat.baseVar] = st.pendingBase;
   if (cat.keyVar && st.pendingKey) updates[cat.keyVar] = st.pendingKey;
@@ -1420,11 +1755,87 @@ function wizardUpdates(
 
 function assertHelperModelWindow(st: WizardState, env: Record<string, string>) {
   if (!st.helperModel) return;
-  if (st.provider !== (env.MODEL_PROVIDER ?? "ollama"))
+  const provider = st.coreConfig
+    ? st.coreConfig.provider
+    : (env.MODEL_PROVIDER ?? "opencode");
+  if (st.provider !== provider)
     throw new ModelValidationError(
       "invalid_selection",
       "helper provider changed",
     );
+}
+
+function coreSaveError(error: unknown): never {
+  if (error instanceof ModelConfigClientError)
+    throw new ModelValidationError(error.code, error.message, {
+      status: error.status,
+      cause: error,
+    });
+  throw error;
+}
+
+async function saveWizardToCore(st: WizardState): Promise<void> {
+  let config: CoreModelConfig;
+  try {
+    config = normalizeCoreConfig(
+      st.coreConfig ??
+        ((await currentConfig()) as unknown as Record<string, unknown>),
+    );
+  } catch (error) {
+    coreSaveError(error);
+  }
+  st.coreConfig = config!;
+  const active = config!;
+  if (st.helperModel) {
+    if (st.provider !== active.provider)
+      throw new ModelValidationError(
+        "invalid_selection",
+        "helper provider changed",
+      );
+    if (typeof st.model !== "string" || !st.model.trim())
+      throw new ModelValidationError(
+        "invalid_selection",
+        "invalid wizard selection",
+      );
+    let saved: Record<string, unknown>;
+    try {
+      saved = await saveCoreModelConfig({
+        flow: "model",
+        provider: active.provider,
+        model: active.model,
+        helperModel: st.model,
+      });
+    } catch (error) {
+      coreSaveError(error);
+    }
+    st.coreConfig = normalizeCoreConfig(saved!);
+    return;
+  }
+  if (!CATALOG[st.provider] || typeof st.model !== "string" || !st.model) {
+    throw new ModelValidationError(
+      "invalid_selection",
+      "invalid wizard selection",
+    );
+  }
+  const flow = st.flow === "think" ? "think" : "model";
+  const draft: Record<string, unknown> = {
+    flow,
+    provider: flow === "think" ? (st.provider || active.provider) : st.provider,
+    model: st.model,
+    effort: st.effort ?? null,
+  };
+  if (flow === "model") {
+    if (st.pendingKey && st.pendingKey.length > 0) draft.key = st.pendingKey;
+    if (st.dropKey) draft.dropKey = true;
+    if (st.pendingBase) draft.base = st.pendingBase;
+  }
+  let saved: Record<string, unknown>;
+  try {
+    saved = await saveCoreModelConfig(draft);
+  } catch (error) {
+    coreSaveError(error);
+  }
+  st.coreConfig = normalizeCoreConfig(saved!);
 }
 
 export async function validateAndSaveWizard(
@@ -1436,6 +1847,7 @@ export async function validateAndSaveWizard(
       upsertEnv(ENV_PATH, updates),
   } = {},
 ) {
+  if (isHubMode()) return saveWizardToCore(st);
   const env = await readEnv();
   const cat = CATALOG[st.provider];
   if (!cat || typeof st.model !== "string") {
@@ -1454,13 +1866,25 @@ export async function validateAndSaveWizard(
 const saveWizard = (st: WizardState) => validateAndSaveWizard(st);
 
 export async function showSaved(st: WizardState) {
-  const {
-    provider,
-    model: chatModel,
-    helperModel,
-    effort,
-  } = await currentConfig();
-  const model = st.helperModel ? helperModel : chatModel;
+  const config: Record<string, unknown> =
+    isHubMode() && st.coreConfig
+      ? (st.coreConfig as unknown as Record<string, unknown>)
+      : ((await currentConfig()) as unknown as Record<string, unknown>);
+  const provider = String(config.provider ?? "opencode");
+  const chatModel = String(config.model ?? "?");
+  const rawHelper =
+    typeof config.helperModel === "string" || config.helperModel === null
+      ? (config.helperModel as string | null)
+      : null;
+  const helperDisplay =
+    typeof config.helperModelDisplay === "string"
+      ? config.helperModelDisplay
+      : displayHelperModel(provider, rawHelper);
+  const model = st.helperModel ? helperDisplay : chatModel;
+  const effort =
+    typeof config.effort === "string" && config.effort.length > 0
+      ? config.effort
+      : null;
   if (!wizardIsCurrent(st)) return;
   delete st.helperModel;
   st.step = "saved";
@@ -1530,6 +1954,7 @@ async function onWizardNokey(st: WizardState): Promise<boolean> {
 
 async function onWizardProv(st: WizardState, action: string): Promise<boolean> {
   const p = action.slice("prov:".length);
+  if (isHubMode()) return pickProvider(st, p);
   return CATALOG[p] ? pickProvider(st, p) : false;
 }
 
@@ -1702,13 +2127,51 @@ async function onWizardRestartNow(st: WizardState): Promise<boolean> {
 async function onWizardHelper(st: WizardState): Promise<boolean> {
   const config = await currentConfig();
   if (!wizardIsCurrent(st)) return false;
+  if (isHubMode()) st.coreConfig = normalizeCoreConfig(config as unknown as Record<string, unknown>);
   st.provider = config.provider;
   st.helperModel = true;
   return showModelScreen(st);
 }
 async function onWizardHelperSame(st: WizardState): Promise<boolean> {
   if (!st.helperModel) return false;
-  await upsertEnv(ENV_PATH, { HELPER_MODEL: "" });
+  if (isHubMode()) {
+    try {
+      let config: CoreModelConfig;
+      try {
+        config = normalizeCoreConfig(
+          st.coreConfig ??
+            ((await currentConfig()) as unknown as Record<string, unknown>),
+        );
+      } catch (error) {
+        coreSaveError(error);
+      }
+      const saved = await saveCoreModelConfig({
+        flow: "model",
+        provider: config!.provider,
+        model: config!.model,
+        helperSame: true,
+      });
+      st.coreConfig = normalizeCoreConfig(saved);
+    } catch (error) {
+      if (!wizardIsCurrent(st)) return false;
+      if (error instanceof ModelValidationError)
+        return showModelValidationError(st, error);
+      return endWizard(
+        st,
+        [
+          `# ${wizardHead(st.flow)}`,
+          tr(
+            "Couldn't save .env: " + String(errorMessage(error)),
+            "Не удалось сохранить .env: " + String(errorMessage(error)),
+          ),
+          menuLine(),
+        ].join("\n\n"),
+      );
+    }
+    if (wizardIsCurrent(st)) await showSaved(st);
+    return true;
+  }
+  await upsertEnv(ENV_PATH, { HELPER_MODEL: null });
   if (wizardIsCurrent(st)) await showSaved(st);
   return true;
 }
@@ -1793,13 +2256,12 @@ async function handleWizardCallback(cq: {
   return handler(live, action);
 }
 
-export function resetMessageCopy(
+export function resetCopyWithModel(
   cmd: string,
-  env: NodeJS.ProcessEnv = process.env,
+  model: { line: string; contextWindow?: number | null },
   locale = getLang(),
 ) {
   const pick = (en: string, ru: string) => (locale === "ru" ? ru : en);
-  const model = modelSummary(env);
   const context = compactNumber(model.contextWindow);
   return cmd === "/restart"
     ? {
@@ -1819,6 +2281,14 @@ export function resetMessageCopy(
           `✨ Новый диалог готов\n\nМодель: ${model.line}\nКонтекст очищен · окно ${context}`,
         ),
       };
+}
+
+export function resetMessageCopy(
+  cmd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  locale = getLang(),
+) {
+  return resetCopyWithModel(cmd, modelSummary(env), locale);
 }
 
 /** Шов для теста: тот же шаг, что зовёт тап по кнопке провайдера. */

@@ -72,7 +72,7 @@ test("/model reads and writes only IVA_ENV_FILE even with a conflicting ROOT/.en
   // A real module import in an isolated root, free of this suite's fs mock.
   mkdirSync(join(root, "scripts/poller"), { recursive: true });
   mkdirSync(join(root, "config"));
-  for (const path of ["package.json", "packages", "node_modules", "agent", "scripts/lib", "scripts/poller/transport.ts"])
+  for (const path of ["package.json", "packages", "node_modules", "agent", "scripts/lib", "scripts/poller/transport.ts", "scripts/poller/model-config-client.ts"])
     symlinkSync(join(ROOT, path), join(root, path));
   for (const file of ["wizards.ts", "config.ts"])
     copyFileSync(join(ROOT, "scripts/poller", file), join(root, "scripts/poller", file));
@@ -139,11 +139,11 @@ test("the model wizard shows the configured provider, valid or not", async () =>
     });
     assert.equal(config.providerLabel, `invalid (${value})`, value);
     // Кнопки всё же надо чем-то нарисовать — визард встаёт на дефолтном провайдере.
-    assert.equal(config.provider, "ollama", value);
+    assert.equal(config.provider, "opencode", value);
   }
-  // Переменной нет — это не опечатка, а дефолт: он и остаётся ollama.
+  // Переменной нет — это не опечатка, а дефолт: он и остаётся opencode.
   const missing = await currentConfig({ readEnv: async () => ({}) });
-  assert.equal(missing.provider, "ollama");
+  assert.equal(missing.provider, "opencode");
   assert.equal(missing.providerIsValid, true);
 });
 
@@ -948,7 +948,7 @@ test("helper model choice invokes validation and writes only HELPER_MODEL", asyn
   const same = await currentConfig({
     readEnv: async () => ({ ...env, HELPER_MODEL: "" }),
   });
-  assert.match(same.helperModel, /same as Iva|как у Ивы/);
+  assert.match(String(same.helperModel), /same as Iva|как у Ивы/);
 });
 
 test("R1 switching provider resets helper model and stale helper cannot save", async () => {

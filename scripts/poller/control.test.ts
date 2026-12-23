@@ -71,6 +71,7 @@ type ControlModule = {
   TELEGRAM_EVE_CALLBACK_PREFIXES: readonly string[];
   TAP_CONTEXT_LIMIT: number;
   tapContextText: (message: Record<string, unknown> | undefined) => string;
+  currentResetCopy: (cmd: string) => Promise<{ pending: string; complete: string }>;
 };
 type RunStatusModule = {
   setChatStatus: (chatKey: string, patch: Record<string, unknown>) => void;
@@ -149,6 +150,7 @@ const {
   TAP_CONTEXT_LIMIT,
   tapContextText,
   TELEGRAM_EVE_CALLBACK_PREFIXES,
+  currentResetCopy,
 } = controlModule as ControlModule;
 const status = runStatusModule as RunStatusModule;
 const { flows } = wizardsModule as WizardsModule;
@@ -3460,5 +3462,134 @@ test("hq:send / hq:cancel callbacks execute server-side strictly for owner in pr
     else process.env.OWNER_USER_ID = prevOwner;
     if (prevGuests === undefined) delete process.env.HILBERT_GUEST_USER_IDS;
     else process.env.HILBERT_GUEST_USER_IDS = prevGuests;
+  }
+});
+
+test("/menu retries transient fetch failed and opens on recovery", async () => {
+  dropFlow();
+  let attempts = 0;
+  const replies: Array<[number | undefined, string]> = [];
+  await withBotApi(
+    () => {
+      attempts += 1;
+      if (attempts < 3) return new TypeError("fetch failed");
+      return botOk();
+    },
+    async () => {
+      assert.equal(
+        await handleControl(textUpdate(9601, "/menu"), {
+          replyImpl: async (chatId, text) => {
+            replies.push([chatId, text]);
+            return { message_id: 1 };
+          },
+        }),
+        true,
+      );
+    },
+  );
+  assert.equal(attempts, 3);
+  assert.deepEqual(replies, []);
+  assert.equal(flows.get(7, "42")?.flow, "menu");
+  dropFlow();
+});
+
+test("/menu sends a guaranteed fallback reply when all transient retries fail", async () => {
+  dropFlow();
+  let attempts = 0;
+  const replies: Array<[number | undefined, string]> = [];
+  await withBotApi(
+    () => {
+      attempts += 1;
+      return new TypeError("fetch failed");
+    },
+    async () => {
+      assert.equal(
+        await handleControl(textUpdate(9602, "/menu"), {
+          replyImpl: async (chatId, text) => {
+            replies.push([chatId, text]);
+            return { message_id: 2 };
+          },
+        }),
+        true,
+      );
+    },
+  );
+  assert.equal(attempts, 3);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0]?.[0], 7);
+  assert.match(String(replies[0]?.[1]), /temporary network|временн/u);
+  dropFlow();
+});
+
+test("/menu does not retry non-transient errors but still replies", async () => {
+  dropFlow();
+  let attempts = 0;
+  const replies: Array<[number | undefined, string]> = [];
+  await withBotApi(
+    () => {
+      attempts += 1;
+      return new Error("bad request");
+    },
+    async () => {
+      assert.equal(
+        await handleControl(textUpdate(9603, "/menu"), {
+          replyImpl: async (chatId, text) => {
+            replies.push([chatId, text]);
+            return { message_id: 3 };
+          },
+        }),
+        true,
+      );
+    },
+  );
+  assert.equal(attempts, 1);
+  assert.equal(replies.length, 1);
+  dropFlow();
+});
+
+test("currentResetCopy in hub mode reads Core loopback and falls back safely without poll.env", async () => {
+  const previousHub = process.env.HILBERT_HUB_MODE;
+  const previousEnv = process.env.IVA_ENV_FILE;
+  const envPath = join(dataDir, "hub-core.env");
+  writeFileSync(envPath, "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\n");
+  process.env.HILBERT_HUB_MODE = "1";
+  process.env.IVA_ENV_FILE = envPath;
+  const previousFetch = globalThis.fetch;
+  try {
+    const requests: Array<{ url: string; body: string }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(input), body: String(init?.body ?? "") });
+      return Response.json({
+        ok: true,
+        config: {
+          provider: "openrouter",
+          providerLabel: "openrouter",
+          providerIsValid: true,
+          model: "openai/gpt-5.1",
+          line: "OpenRouter · openai/gpt-5.1",
+          contextWindow: 131072,
+        },
+      });
+    }) as typeof fetch;
+    const copy = await currentResetCopy("/new");
+    assert.match(copy.complete, /OpenRouter · openai\/gpt-5\.1/u);
+    assert.match(copy.complete, /окно 131,072/u);
+    assert.equal(requests.length, 1);
+    assert.match(requests[0].url, /\/eve\/v1\/telegram\/model-config$/u);
+    assert.match(requests[0].body, /"action":"get"/u);
+    assert.doesNotMatch(copy.complete, /Ollama|deepseek-v4-pro/u);
+
+    globalThis.fetch = (async () => {
+      throw new TypeError("fetch failed");
+    }) as typeof fetch;
+    const fallback = await currentResetCopy("/new");
+    assert.match(fallback.complete, /OpenCode · deepseek-v4\.1-flash/u);
+    assert.doesNotMatch(fallback.complete, /Ollama|deepseek-v4-pro/u);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousHub === undefined) delete process.env.HILBERT_HUB_MODE;
+    else process.env.HILBERT_HUB_MODE = previousHub;
+    if (previousEnv === undefined) delete process.env.IVA_ENV_FILE;
+    else process.env.IVA_ENV_FILE = previousEnv;
   }
 });

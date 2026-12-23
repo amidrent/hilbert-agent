@@ -54,6 +54,7 @@ import { compactionUsageMiddleware, type UsageLabel } from "./lib/usage-tap.ts";
 import { isRecord } from "../packages/guards/index.ts";
 import { getActiveBrokerEnv } from "eve/core/tool-loop";
 import { compactionThreshold } from "./lib/compaction.ts";
+import { isTransientNetworkError } from "./lib/transient-fetch.ts";
 
 type WrappableModel = Parameters<typeof wrapLanguageModel>[0]["model"];
 type ModelStreamPart =
@@ -265,13 +266,55 @@ export function providerEndpoint(
 // провайдера — ровно то «имя SDK», которое Go отказывается принимать. Поэтому у Go свой
 // fetch: имя клиента ставится в самом запросе, после SDK. ID диалога SDK не трогает,
 // он едет обычными заголовками модели.
-export const opencodeFetch: typeof fetch = (input, init) => {
+// Pre-response transient network drops (`fetch failed`, ECONNRESET, UND_ERR_SOCKET) are
+// retried up to 2 times (300ms/900ms) unless the caller already aborted the signal.
+export interface OpencodeFetchOptions {
+  fetchFn?: typeof fetch;
+  sleepFn?: (ms: number) => Promise<void>;
+}
+const OPENCODE_RETRY_DELAYS_MS = [300, 900] as const;
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function opencodeFetchWithRetry(
+  input: Parameters<typeof fetch>[0],
+  init?: RequestInit,
+  { fetchFn = fetch, sleepFn = defaultSleep }: OpencodeFetchOptions = {},
+): Promise<Response> {
   const headers = new Headers(
     init?.headers ?? (input instanceof Request ? input.headers : undefined),
   );
   headers.set("user-agent", IVA_USER_AGENT);
-  return fetch(input, { ...init, headers });
-};
+  const requestInit = { ...init, headers };
+  const aborted = () =>
+    new DOMException("The operation was aborted.", "AbortError");
+  let retries = 0;
+  for (;;) {
+    if (init?.signal?.aborted) throw aborted();
+    try {
+      return await fetchFn(input, requestInit);
+    } catch (error) {
+      if (
+        init?.signal?.aborted ||
+        !isTransientNetworkError(error) ||
+        retries >= OPENCODE_RETRY_DELAYS_MS.length
+      )
+        throw error;
+      const delay = OPENCODE_RETRY_DELAYS_MS[retries];
+      retries += 1;
+      await sleepFn(delay);
+      if (init?.signal?.aborted) throw aborted();
+    }
+  }
+}
+
+export function createOpencodeFetch(
+  options: OpencodeFetchOptions = {},
+): typeof fetch {
+  return (input, init) => opencodeFetchWithRetry(input, init, options);
+}
+
+export const opencodeFetch: typeof fetch = createOpencodeFetch();
 
 // THINKING_EFFORT (.env, пишут /model и /think в Telegram): reasoning-усилие модели.
 // Codex получает его через providerOptions.openai.reasoningEffort ниже. Ollama Cloud

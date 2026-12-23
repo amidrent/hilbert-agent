@@ -2335,3 +2335,138 @@ await test("codex: generateText с молчащим потоком обрыва�
   await rejected;
   assert.equal(providerSignal?.aborted, true);
 });
+
+// --- OpenCode fetch: pre-response transient retry ------------------------------------------
+await test("opencodeFetchWithRetry retries transient network drops twice (300ms/900ms) and preserves Go headers", async () => {
+  const { opencodeFetchWithRetry, IVA_USER_AGENT } = await import("./provider.ts");
+  let attempts = 0;
+  const sleeps: number[] = [];
+  let seenHeaders: Headers | undefined;
+  const response = await opencodeFetchWithRetry(
+    "https://opencode.ai/zen/go/v1/chat/completions",
+    { headers: { Authorization: "Bearer sk-test" } },
+    {
+      fetchFn: async (_input, init) => {
+        attempts += 1;
+        seenHeaders = new Headers(init?.headers);
+        if (attempts === 1) throw new TypeError("fetch failed");
+        if (attempts === 2) {
+          const socket = Object.assign(new Error("other side closed"), {
+            code: "UND_ERR_SOCKET",
+          });
+          throw Object.assign(new Error("wrapper"), { cause: socket });
+        }
+        return new Response("ok", { status: 200 });
+      },
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [300, 900]);
+  assert.equal(seenHeaders?.get("user-agent"), IVA_USER_AGENT);
+  assert.equal(seenHeaders?.get("authorization"), "Bearer sk-test");
+});
+
+await test("opencodeFetchWithRetry throws after two retries and never retries semantic/abort errors", async () => {
+  const { opencodeFetchWithRetry } = await import("./provider.ts");
+  let attempts = 0;
+  const sleeps: number[] = [];
+  await assert.rejects(
+    () =>
+      opencodeFetchWithRetry(
+        "https://opencode.ai/zen/go/v1/chat/completions",
+        undefined,
+        {
+          fetchFn: async () => {
+            attempts += 1;
+            const error = new Error("socket hang up");
+            (error as Error & { code?: string }).code = "ECONNRESET";
+            throw error;
+          },
+          sleepFn: async (ms) => {
+            sleeps.push(ms);
+          },
+        },
+      ),
+    /socket hang up/u,
+  );
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [300, 900]);
+
+  for (const error of [
+    new Error("HTTP 400 semantic failure"),
+    Object.assign(new Error("The operation was aborted."), { name: "AbortError" }),
+    Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+  ]) {
+    let callCount = 0;
+    const wait: number[] = [];
+    // UND_ERR_CONNECT_TIMEOUT IS transient (three attempts); the other two are not.
+    const transient = (error as { code?: string }).code === "UND_ERR_CONNECT_TIMEOUT";
+    await assert.rejects(
+      () =>
+        opencodeFetchWithRetry(
+          "https://opencode.ai/zen/go/v1/chat/completions",
+          undefined,
+          {
+            fetchFn: async () => {
+              callCount += 1;
+              throw error;
+            },
+            sleepFn: async (ms) => {
+              wait.push(ms);
+            },
+          },
+        ),
+      /./u,
+      error.message,
+    );
+    assert.equal(callCount, transient ? 3 : 1, error.message);
+    assert.deepEqual(wait, transient ? [300, 900] : [], error.message);
+  }
+});
+
+await test("opencodeFetchWithRetry respects an already-aborted AbortSignal", async () => {
+  const { opencodeFetchWithRetry } = await import("./provider.ts");
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      opencodeFetchWithRetry(
+        "https://opencode.ai/zen/go/v1/chat/completions",
+        { signal: controller.signal },
+        {
+          fetchFn: async () => {
+            calls += 1;
+            return new Response("never", { status: 200 });
+          },
+          sleepFn: async () => assert.fail("must not sleep when aborted"),
+        },
+      ),
+    /aborted|Abort/iu,
+  );
+  assert.equal(calls, 0);
+
+  const during = new AbortController();
+  let duringCalls = 0;
+  await assert.rejects(
+    () =>
+      opencodeFetchWithRetry(
+        "https://opencode.ai/zen/go/v1/chat/completions",
+        { signal: during.signal },
+        {
+          fetchFn: async () => {
+            duringCalls += 1;
+            during.abort();
+            throw new TypeError("fetch failed");
+          },
+          sleepFn: async () => assert.fail("must not sleep after abort"),
+        },
+      ),
+    /fetch failed/u,
+  );
+  assert.equal(duringCalls, 1);
+});

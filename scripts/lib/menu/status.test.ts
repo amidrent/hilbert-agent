@@ -179,3 +179,64 @@ test("status uses the shared Claude model window without a configured override",
   const view = await status.default.render(state, context);
   assert.match(view.text, /\| Окно контекста \| 1M \|/);
 });
+
+test("hub status reads Core loopback config and falls back safely without poll.env model keys", async () => {
+  const { root, envPath } = await fixture();
+  await writeFile(
+    envPath,
+    "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\nSEARCH_PROVIDER=brave\nBRAVE_API_KEY=stale\n",
+  );
+  const state: StatusState = { chatId: 1, userId: "2", screen: "st" };
+  const context: StatusContext = {
+    deps: {
+      root,
+      envPath,
+      dataDir: join(root, "data"),
+      probeUserbotHealth: async () => ({ state: "off" }),
+    },
+    flows: { get: () => null, screen: async () => undefined },
+    getLang: () => "en",
+    tr: (en) => en,
+  };
+  const previousHub = process.env.HILBERT_HUB_MODE;
+  const previousFetch = globalThis.fetch;
+  process.env.HILBERT_HUB_MODE = "1";
+  try {
+    let requested = "";
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested = String(input);
+      return Response.json({
+        ok: true,
+        config: {
+          hubMode: true,
+          provider: "openrouter",
+          providerLabel: "openrouter",
+          providerIsValid: true,
+          model: "openai/gpt-5.1",
+          contextWindow: 131072,
+          effort: "high",
+          searchProvider: "exa",
+          searchHasKey: true,
+        },
+      });
+    }) as typeof fetch;
+    const view = await status.default.render(state, context);
+    assert.match(requested, /\/eve\/v1\/telegram\/model-config$/u);
+    assert.match(view.text, /\| Model \| openrouter · openai\/gpt-5\.1 · thinking high \|/u);
+    assert.match(view.text, /\| Context window \| 131,072 \|/u);
+    assert.match(view.text, /\| Search \| exa 🔑 \|/u);
+    assert.doesNotMatch(view.text, /ollama|deepseek-v4-pro|brave/u);
+
+    globalThis.fetch = (async () => {
+      throw new Error("offline");
+    }) as typeof fetch;
+    const fallback = await status.default.render(state, context);
+    assert.match(fallback.text, /\| Model \| OpenCode · deepseek-v4\.1-flash \|/u);
+    assert.match(fallback.text, /\| Context window \| 131,072 \|/u);
+    assert.doesNotMatch(fallback.text, /ollama|deepseek-v4-pro|\?/u);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousHub === undefined) delete process.env.HILBERT_HUB_MODE;
+    else process.env.HILBERT_HUB_MODE = previousHub;
+  }
+});

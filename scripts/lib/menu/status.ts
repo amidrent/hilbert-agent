@@ -9,6 +9,8 @@ import { homedir } from "node:os";
 import { readEnvValues } from "../env-file.ts";
 import { catalogProvider } from "../model-catalog.ts";
 import { modelSummary, compactNumber } from "../model-summary.ts";
+import { SAFE_MODEL_SUMMARY } from "../../../packages/model-config/index.ts";
+import { getCoreModelConfig, isHubMode } from "../../poller/model-config-client.ts";
 import { SEARCH_CATALOG } from "../search-catalog.ts";
 import { readEntries, summarize } from "../usage.ts";
 import {
@@ -86,29 +88,88 @@ function usageToday(
   }
 }
 
+type CoreStatusConfig = {
+  provider?: unknown;
+  providerLabel?: unknown;
+  model?: unknown;
+  contextWindow?: unknown;
+  effort?: unknown;
+  searchProvider?: unknown;
+  searchHasKey?: unknown;
+};
+
 // Собирает быстрые поля (без медленной пробы) — переиспользуется первым рендером и async-edit'ом.
-function fastFields(env: Env, ctx: MenuContext) {
-  const summary = modelSummary(env);
-  const configuredProvider = env.MODEL_PROVIDER ?? "ollama";
-  const cat = catalogProvider(configuredProvider);
-  const searchProv =
-    typeof env.SEARCH_PROVIDER === "string" &&
-    Object.hasOwn(SEARCH_CATALOG, env.SEARCH_PROVIDER)
-      ? env.SEARCH_PROVIDER
-      : "tavily";
-  const searchCat = SEARCH_CATALOG[searchProv as keyof typeof SEARCH_CATALOG];
+function fastFields(
+  env: Env,
+  ctx: MenuContext,
+  core?: CoreStatusConfig | null,
+) {
+  let provider: string;
+  let model: string;
+  let contextWindow: string;
+  let effort: string;
+  let searchProv: string;
+  let hasKey: boolean;
+  if (core) {
+    provider =
+      typeof core.providerLabel === "string"
+        ? core.providerLabel
+        : typeof core.provider === "string"
+          ? core.provider
+          : SAFE_MODEL_SUMMARY.provider;
+    model = typeof core.model === "string" ? core.model : SAFE_MODEL_SUMMARY.model;
+    contextWindow = compactNumber(
+      typeof core.contextWindow === "number"
+        ? core.contextWindow
+        : SAFE_MODEL_SUMMARY.contextWindow,
+    );
+    effort =
+      typeof core.effort === "string" ? core.effort.toLowerCase() : "";
+    searchProv =
+      typeof core.searchProvider === "string"
+        ? core.searchProvider
+        : "tavily";
+    hasKey = core.searchHasKey === true;
+  } else {
+    const summary = modelSummary(env);
+    const configuredProvider = env.MODEL_PROVIDER ?? "opencode";
+    const cat = catalogProvider(configuredProvider);
+    provider = cat ? configuredProvider : `invalid (${configuredProvider})`;
+    model = summary.model;
+    contextWindow = compactNumber(summary.contextWindow);
+    effort = cat ? (env.THINKING_EFFORT || "").toLowerCase() : "";
+    searchProv =
+      typeof env.SEARCH_PROVIDER === "string" &&
+      Object.hasOwn(SEARCH_CATALOG, env.SEARCH_PROVIDER)
+        ? env.SEARCH_PROVIDER
+        : "tavily";
+    const searchCat = SEARCH_CATALOG[searchProv as keyof typeof SEARCH_CATALOG];
+    hasKey = Boolean(searchCat && env[searchCat.keyVar]);
+  }
   return {
     version: version(ctx.deps.root),
-    provider: cat ? configuredProvider : `invalid (${configuredProvider})`,
-    model: summary.model,
-    contextWindow: compactNumber(summary.contextWindow),
-    effort: cat ? (env.THINKING_EFFORT || "").toLowerCase() : "",
+    provider,
+    model,
+    contextWindow,
+    effort,
     searchProv,
-    hasKey: Boolean(searchCat && env[searchCat.keyVar]),
+    hasKey,
     lang: ctx.getLang(),
     gws: existsSync(join(homedir(), ".config/gws/client_secret.json")),
     usage: usageToday(ctx.deps.dataDir, env.ASSISTANT_TIMEZONE, ctx.tr),
   };
+}
+
+function safeHubFields(env: Env, ctx: MenuContext) {
+  return fastFields(env, ctx, {
+    provider: SAFE_MODEL_SUMMARY.provider,
+    providerLabel: SAFE_MODEL_SUMMARY.provider,
+    model: SAFE_MODEL_SUMMARY.model,
+    contextWindow: SAFE_MODEL_SUMMARY.contextWindow,
+    effort: "",
+    searchProvider: "tavily",
+    searchHasKey: false,
+  });
 }
 
 function buildView(
@@ -144,7 +205,17 @@ export default {
   parent: PARENT,
   async render(st: StatusState, ctx: MenuContext) {
     const env = (await readEnvValues(ctx.deps.envPath)) as Env;
-    const d = fastFields(env, ctx);
+    let d: ReturnType<typeof fastFields>;
+    if (isHubMode()) {
+      try {
+        const config = (await getCoreModelConfig()) as CoreStatusConfig;
+        d = fastFields(env, ctx, config);
+      } catch {
+        d = safeHubFields(env, ctx);
+      }
+    } else {
+      d = fastFields(env, ctx);
+    }
 
     // Медленную пробу гоним ОТДЕЛЬНО и правим сообщение по готовности — только если экран
     // всё ещё текущий (пользователь не ушёл в другой раздел / не закрыл меню).

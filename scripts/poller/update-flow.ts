@@ -4,6 +4,8 @@ import { basename, join } from "node:path";
 import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { readEnvFresh } from "../lib/env-file.ts";
+import { SAFE_MODEL_SUMMARY } from "../../packages/model-config/index.ts";
+import { getCoreModelConfig, isHubMode } from "./model-config-client.ts";
 import { INSTALL_COUNT_SWITCHES } from "../lib/install-count.ts";
 import {
   inspectUpstream,
@@ -156,6 +158,50 @@ export function launchIvaCommand(
   );
 }
 
+async function hubModelLine(): Promise<string> {
+  try {
+    const config = await getCoreModelConfig();
+    if (typeof config.line === "string" && config.line.trim())
+      return config.line;
+  } catch (error) {
+    log("model config get failed:", (error as ErrorLike).message);
+  }
+  return SAFE_MODEL_SUMMARY.line;
+}
+
+async function hubModelEnv(
+  env: NodeJS.ProcessEnv,
+): Promise<NodeJS.ProcessEnv> {
+  if (!isHubMode()) return env;
+  try {
+    const config = await getCoreModelConfig();
+    const provider =
+      typeof config.provider === "string" && config.provider
+        ? config.provider
+        : "opencode";
+    const model =
+      typeof config.model === "string" && config.model
+        ? config.model
+        : SAFE_MODEL_SUMMARY.model;
+    return {
+      ...env,
+      MODEL_PROVIDER: provider,
+      [`${provider.toUpperCase()}_MODEL`]: model,
+      ...(typeof config.contextWindow === "number"
+        ? { [`${provider.toUpperCase()}_CONTEXT_WINDOW`]: String(config.contextWindow) }
+        : {}),
+    };
+  } catch (error) {
+    log("model config get failed:", (error as ErrorLike).message);
+    return {
+      ...env,
+      MODEL_PROVIDER: "opencode",
+      OPENCODE_MODEL: SAFE_MODEL_SUMMARY.model,
+      OPENCODE_CONTEXT_WINDOW: String(SAFE_MODEL_SUMMARY.contextWindow),
+    };
+  }
+}
+
 export async function handleUpdateCheck(
   chatId: string | number,
   {
@@ -198,14 +244,17 @@ export async function handleUpdateCheck(
   if (!info.hasCommitUpdate) {
     // Not modelSummary(process.env): the /model wizard edits .env at runtime and restarts
     // only the agent — this bridge keeps running, so its env snapshot may hold the old model.
-    const model = modelSummary(await envImpl());
+    // In hub mode the model line comes from Core's hilbert.env through the loopback API.
+    const line = isHubMode()
+      ? await hubModelLine()
+      : modelSummary(await envImpl()).line;
     return messageEditSucceeded(
       await edit(
         chatId,
         status.message_id,
         tr(
-          `✅ You're up to date\n\nIva v${info.localVersion ?? "?"}\nModel: ${model.line}`,
-          `✅ У вас актуальная версия\n\nIva v${info.localVersion ?? "?"}\nМодель: ${model.line}`,
+          `✅ You're up to date\n\nIva v${info.localVersion ?? "?"}\nModel: ${line}`,
+          `✅ У вас актуальная версия\n\nIva v${info.localVersion ?? "?"}\nМодель: ${line}`,
         ),
       ),
     );
@@ -448,7 +497,7 @@ async function deliverFinal(
   let reporter;
   try {
     const env = await readEnvFresh(ENV_PATH);
-    reporter = reporterFor(job, env.TELEGRAM_BOT_TOKEN, env);
+    reporter = reporterFor(job, env.TELEGRAM_BOT_TOKEN, await hubModelEnv(env));
     if (!reporter) return false; // No chat, no message: nothing to answer.
     return await reporter.complete(versions);
   } catch (error) {
@@ -471,7 +520,7 @@ async function deliverUnfinished(
   let reporter;
   try {
     const env = await readEnvFresh(ENV_PATH);
-    reporter = reporterFor(job, env.TELEGRAM_BOT_TOKEN, env);
+    reporter = reporterFor(job, env.TELEGRAM_BOT_TOKEN, await hubModelEnv(env));
     if (!reporter) return false; // No chat, no message: nothing to answer.
     return await reporter.unfinished(beforeVersion, detail);
   } catch (error) {

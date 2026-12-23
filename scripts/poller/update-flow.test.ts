@@ -563,3 +563,73 @@ test("/update fails loudly rather than answering about the repository above the 
 
   assert.match(texts[1] ?? "", /Couldn't check for updates/u);
 });
+
+test("hub /update up-to-date model line comes from Core loopback, never poll.env", async () => {
+  const previousHub = process.env.HILBERT_HUB_MODE;
+  const previousFetch = mutableGlobal.fetch;
+  process.env.HILBERT_HUB_MODE = "1";
+  try {
+    for (const [coreResult, expected, forbidden] of [
+      [
+        async () =>
+          Response.json({
+            ok: true,
+            config: {
+              provider: "openrouter",
+              model: "openai/gpt-5.1",
+              line: "OpenRouter · openai/gpt-5.1",
+              contextWindow: 131072,
+            },
+          }),
+        /Model: OpenRouter · openai\/gpt-5\.1/u,
+        /Ollama|deepseek-v4-pro/u,
+      ],
+      [
+        async () => {
+          throw new Error("offline");
+        },
+        /Model: OpenCode · deepseek-v4\.1-flash/u,
+        /Ollama|deepseek-v4-pro/u,
+      ],
+    ] as const) {
+      const texts: string[] = [];
+      let requestedCore = 0;
+      mutableGlobal.fetch = async (url, init) => {
+        const target = String(url);
+        if (target.endsWith("/eve/v1/telegram/model-config")) {
+          requestedCore += 1;
+          return (await coreResult()) as unknown as {
+            json(): Promise<{ ok: boolean; result: unknown }>;
+          };
+        }
+        const body = JSON.parse(init?.body ?? "{}") as {
+          text?: string;
+          rich_message?: { markdown?: string };
+        };
+        const text = screenText(body);
+        if (text) texts.push(text);
+        return { json: async () => ({ ok: true, result: { message_id: 73 } }) };
+      };
+      await handleUpdateCheck(1, {
+        inspectImpl: async () => ({
+          hasCommitUpdate: false,
+          hasVersionUpdate: false,
+          localVersion: "1.2.3",
+          remoteVersion: "1.2.3",
+        }),
+        markNotifiedImpl: async () => {},
+        envImpl: async () => ({
+          MODEL_PROVIDER: "ollama",
+          OLLAMA_MODEL: "deepseek-v4-pro",
+        }),
+      });
+      assert.equal(requestedCore, 1);
+      assert.match(texts.at(-1) ?? "", expected);
+      assert.doesNotMatch(texts.join("\n"), forbidden);
+    }
+  } finally {
+    mutableGlobal.fetch = previousFetch;
+    if (previousHub === undefined) delete process.env.HILBERT_HUB_MODE;
+    else process.env.HILBERT_HUB_MODE = previousHub;
+  }
+});

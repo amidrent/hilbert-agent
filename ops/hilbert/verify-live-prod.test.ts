@@ -13,6 +13,15 @@ type Fields = Record<string, string>;
 type Role = "prod" | "owner" | "guest_dm";
 type Route = { provider: string; model: string; transport: string };
 type Owner = Route & { line: string };
+type CoreModelConfig = {
+  provider: string;
+  providerLabel: string;
+  providerIsValid: boolean;
+  model: string;
+  line: string;
+  contextWindow?: number;
+  availableProviders?: Array<{ id: string; hasKey: boolean }>;
+};
 const neon = { provider: "antigravity", model: "gemini-4-neon", transport: "acp" };
 const carbon = { ...neon, model: "gemini-4-carbon" };
 const codex = { provider: "codex", model: "gpt-6.3-astra", transport: "codex" };
@@ -23,7 +32,16 @@ const gate = await import(`data:text/javascript;base64,${Buffer.from(source).toS
   parseFields(raw: string, separator: string): Fields;
   unitProof(name: string, state: Fields): void;
   mountProof(raw: string): void;
-  envProof(home: string, core: Fields, poll: Fields, disk: Fields): Owner;
+  envProof(home: string, core: Fields, poll: Fields, disk: Fields, pollDisk?: Fields | null): Owner;
+  splitEnvMode(core: Fields, poll: Fields): boolean;
+  coreModelConfigProof(config: CoreModelConfig, owner: Owner): void;
+  probeCoreModelConfig(
+    root: string,
+    coreEnv: Fields,
+    owner: Owner,
+    fetchImpl?: typeof fetch,
+  ): Promise<CoreModelConfig>;
+  probeHubPoller(root: string, livePollEnv: Fields, owner: Owner): void;
   pollerProof(copy: string, config: unknown, owner: Owner): void;
   probePoller(root: string, env: Fields, owner: Owner): void;
   probeIntegrations(root: string, env: Fields): Promise<void>;
@@ -391,3 +409,190 @@ for (const point of ["before", "after", "terminal"] as const) {
     });
   }
 }
+
+
+function splitEnvironment(t: TestContext, route: Route = {
+  provider: "opencode",
+  model: "deepseek-v4.1-flash",
+  transport: "openai-compatible",
+}) {
+  const home = temp(t);
+  const relay = join(home, ".config/hilbert-v4");
+  const coreEnvPath = join(home, ".config/hilbert-prod/hilbert.env");
+  const pollEnvPath = join(home, ".config/hilbert-prod/poll.env");
+  mkdirSync(relay, { recursive: true });
+  mkdirSync(dirname(coreEnvPath), { recursive: true });
+  const coreDisk: Fields = {
+    ASSISTANT_BEARER: "unit-test",
+    OWNER_USER_ID: "1",
+    TELEGRAM_ALLOWED_USER_IDS: "1",
+    TELEGRAM_WEBHOOK_SECRET_TOKEN: "hub-secret",
+    HILBERT_PRIMARY_BOT_ID: "1",
+    MODEL_PROVIDER: route.provider,
+    [`${route.provider.toUpperCase()}_MODEL`]: route.model,
+  };
+  if (["opencode", "openrouter"].includes(route.provider))
+    coreDisk[`${route.provider.toUpperCase()}_API_KEY`] = "test";
+  const core: Fields = {
+    ...coreDisk,
+    HOME: home,
+    IVA_ENV_FILE: coreEnvPath,
+    ASSISTANT_DATA_DIR: join(home, ".local/state/hilbert-prod/data"),
+    LOCAL_ASR_URL: "http://127.0.0.1:44130",
+    WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: "3600000",
+    SECOND_BRAIN_MCP_URL: "http://127.0.0.1:18743/mcp",
+    SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, "sb-mcp.token"),
+    HQ_RELAY_TOKEN_FILE: join(relay, "hq-relay-ro.token"),
+  };
+  const pollDisk: Fields = {
+    TELEGRAM_BOT_TOKEN: "1:fixture",
+    HILBERT_PRIMARY_BOT_ID: "1",
+    OWNER_USER_ID: "1",
+    TELEGRAM_ALLOWED_USER_IDS: "1",
+    ASSISTANT_BEARER: "unit-test",
+    TELEGRAM_WEBHOOK_SECRET_TOKEN: "hub-secret",
+  };
+  const poll: Fields = {
+    ...pollDisk,
+    HOME: home,
+    IVA_ENV_FILE: pollEnvPath,
+    ASSISTANT_DATA_DIR: join(home, ".local/state/hilbert-prod/data"),
+    TELEGRAM_MIGRATION_NO_DROP: "1",
+    HQ_RELAY_TOKEN_FILE: join(relay, "hq-relay.token"),
+  };
+  writeFileSync(coreEnvPath, Object.entries(coreDisk).map(([k, v]) => `${k}=${v}\n`).join(""), { mode: 0o600 });
+  writeFileSync(pollEnvPath, Object.entries(pollDisk).map(([k, v]) => `${k}=${v}\n`).join(""), { mode: 0o600 });
+  return { home, core, poll, coreDisk, pollDisk, coreEnvPath, pollEnvPath, relay };
+}
+
+void test("split-env detection is strictly IVA_ENV_FILE inequality", () => {
+  const core = { IVA_ENV_FILE: "/tmp/a" };
+  const poll = { IVA_ENV_FILE: "/tmp/b" };
+  assert.equal(gate.splitEnvMode(core, poll), true);
+  assert.equal(gate.splitEnvMode(core, { IVA_ENV_FILE: "/tmp/a" }), false);
+  assert.equal(gate.splitEnvMode({}, poll), false);
+  assert.equal(gate.splitEnvMode(core, {}), false);
+});
+
+void test("split envProof verifies core matches hilbert.env and poll matches poll.env, forbidding model keys", (t) => {
+  const f = splitEnvironment(t);
+  const owner = gate.envProof(f.home, f.core, f.poll, f.coreDisk, f.pollDisk);
+  assert.equal(owner.provider, "opencode");
+  assert.equal(owner.model, "deepseek-v4.1-flash");
+  assert.equal(owner.line, "OpenCode · deepseek-v4.1-flash");
+  // Split mode requires the poll.env snapshot.
+  assert.throws(() => gate.envProof(f.home, f.core, f.poll, f.coreDisk), /poll\.env/u);
+  // Core must point at hilbert.env and poll at poll.env.
+  assert.throws(
+    () => gate.envProof(f.home, { ...f.core, IVA_ENV_FILE: join(f.home, "other.env") }, f.poll, f.coreDisk, f.pollDisk),
+    /core IVA_ENV_FILE drift/u,
+  );
+  assert.throws(
+    () => gate.envProof(f.home, f.core, { ...f.poll, IVA_ENV_FILE: join(f.home, "other-poll.env") }, f.coreDisk, f.pollDisk),
+    /poll IVA_ENV_FILE drift/u,
+  );
+  // Model/provider keys are forbidden in poll.env and the poller live environment.
+  for (const key of [
+    "MODEL_PROVIDER",
+    "OPENCODE_MODEL",
+    "OPENCODE_API_KEY",
+    "CUSTOM_BASE_URL",
+    "HELPER_MODEL",
+    "THINKING_EFFORT",
+    "HILBERT_GUEST_MODEL",
+  ]) {
+    assert.throws(
+      () => gate.envProof(f.home, f.core, f.poll, f.coreDisk, { ...f.pollDisk, [key]: "x" }),
+      /poll\.env: forbidden model/u,
+      key,
+    );
+    assert.throws(
+      () => gate.envProof(f.home, f.core, { ...f.poll, [key]: "x" }, f.coreDisk, f.pollDisk),
+      /poll: forbidden model/u,
+      key,
+    );
+  }
+  // Live processes must match their own environment file, not the other half.
+  assert.throws(
+    () => gate.envProof(f.home, f.core, { ...f.poll, TELEGRAM_BOT_TOKEN: "1:stale" }, f.coreDisk, f.pollDisk),
+    /live environment differs from poll\.env/u,
+  );
+  assert.throws(
+    () => gate.envProof(f.home, { ...f.core, OPENCODE_MODEL: "stale" }, f.poll, f.coreDisk, f.pollDisk),
+    /live environment differs from hilbert\.env/u,
+  );
+  assert.throws(
+    () => gate.envProof(f.home, { ...f.core, MODEL_PROVIDER: "evil" }, f.poll, { ...f.coreDisk, MODEL_PROVIDER: "evil" }, f.pollDisk),
+    /invalid MODEL_PROVIDER/u,
+  );
+});
+
+void test("split probeCoreModelConfig verifies the loopback route contract and secret-free config", async (t) => {
+  const f = splitEnvironment(t);
+  const owner = gate.envProof(f.home, f.core, f.poll, f.coreDisk, f.pollDisk);
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const config: CoreModelConfig = {
+    provider: "opencode",
+    providerLabel: "opencode",
+    providerIsValid: true,
+    model: "deepseek-v4.1-flash",
+    line: "OpenCode · deepseek-v4.1-flash",
+    contextWindow: 131072,
+    availableProviders: [{ id: "opencode", hasKey: true }],
+  };
+  const fetchImpl: typeof fetch = async (input, init) => {
+    seenUrl = String(input);
+    seenInit = init;
+    return Response.json({ ok: true, config });
+  };
+  const result = await gate.probeCoreModelConfig(process.cwd(), f.core, owner, fetchImpl);
+  assert.equal(result.provider, "opencode");
+  assert.match(seenUrl, /\/eve\/v1\/telegram\/model-config$/u);
+  assert.equal(seenInit?.method, "POST");
+  assert.equal(
+    new Headers(seenInit?.headers).get("x-telegram-bot-api-secret-token"),
+    "hub-secret",
+  );
+  assert.deepEqual(JSON.parse(String(seenInit?.body)), { action: "get" });
+
+  // Drifting provider/model/line or leaked key fields fails closed.
+  const variants: CoreModelConfig[] = [
+    { ...config, provider: "openrouter" },
+    { ...config, model: "stale-model" },
+    { ...config, line: "Ollama · deepseek-v4-pro" },
+    { ...config, providerIsValid: false },
+    { ...config, apiKey: "sk-secret" } as CoreModelConfig,
+  ];
+  for (const bad of variants)
+    await assert.rejects(
+      () =>
+        gate.probeCoreModelConfig(
+          process.cwd(),
+          f.core,
+          owner,
+          async () => Response.json({ ok: true, config: bad }),
+        ),
+      /model-config/u,
+    );
+});
+
+void test("split hub poller proof checks /new and model config against owner", (t) => {
+  const f = splitEnvironment(t);
+  const owner = gate.envProof(f.home, f.core, f.poll, f.coreDisk, f.pollDisk);
+  const config = {
+    provider: "opencode",
+    providerLabel: "opencode",
+    providerIsValid: true,
+    model: "deepseek-v4.1-flash",
+  };
+  gate.pollerProof("Модель: OpenCode · deepseek-v4.1-flash", config, owner);
+  assert.throws(
+    () => gate.pollerProof("Модель: Ollama · deepseek-v4-pro", config, owner),
+    /\/new/u,
+  );
+  assert.throws(
+    () => gate.pollerProof("Модель: OpenCode · deepseek-v4.1-flash", { ...config, provider: "ollama" }, owner),
+    /\/model/u,
+  );
+});

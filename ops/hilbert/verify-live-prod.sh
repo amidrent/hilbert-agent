@@ -130,30 +130,65 @@ const optionalEnvKeys = [
   'KLIPY_API_KEY', 'TENOR_API_KEY', 'GIPHY_API_KEY',
 ];
 
-export function envProof(home, core, poll, disk) {
-  const owner = ownerRoute(disk);
-  const relay = join(home, '.config/hilbert-v4');
-  const shared = {
-    IVA_ENV_FILE: join(home, '.config/hilbert-prod/hilbert.env'),
-    ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
-  };
-  for (const [name, env, expected] of [
-    [coreUnit, core, {
+const POLL_FORBIDDEN_MODEL_KEY =
+  /^(?:MODEL_PROVIDER|HELPER_MODEL|THINKING_EFFORT|CUSTOM_BASE_URL|.*_MODEL|.*_API_KEY)$/u;
+
+export function splitEnvMode(core, poll) {
+  return Boolean(poll.IVA_ENV_FILE && core.IVA_ENV_FILE && poll.IVA_ENV_FILE !== core.IVA_ENV_FILE);
+}
+
+function verifyLiveEnvironment(name, env, disk, expected, forbiddenMessage) {
+  for (const key of ['HQ_RELAY_TOKEN', 'SECOND_BRAIN_MCP_TOKEN', 'HILBERT_ALLOW_UNCONFINED_TEST', 'CLAUDE_COMMAND', 'OLLAMA_BASE_URL'])
+    check(!Object.hasOwn(env, key), `${name}: forbidden ${key}`);
+  for (const [key, value] of Object.entries(expected))
+    check(env[key] === value, `${name}: ${key} drift`);
+  for (const key of Object.keys(disk))
+    check(env[key] === disk[key], `${name}: live environment differs from ${forbiddenMessage}`);
+  for (const key of optionalEnvKeys)
+    check(Object.hasOwn(disk, key) || !Object.hasOwn(env, key), `${name}: ${key} drift`);
+}
+
+export function envProof(home, core, poll, disk, pollDisk = null) {
+  const split = splitEnvMode(core, poll);
+  if (!split) {
+    const owner = ownerRoute(disk);
+    const relay = join(home, '.config/hilbert-v4');
+    const shared = {
+      IVA_ENV_FILE: join(home, '.config/hilbert-prod/hilbert.env'),
+      ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
+    };
+    verifyLiveEnvironment(coreUnit, core, disk, { ...shared,
       WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: '3600000', LOCAL_ASR_URL: base + '44130',
       SECOND_BRAIN_MCP_URL: base + '18743/mcp', SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, 'sb-mcp.token'),
-      HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay-ro.token'),
-    }],
-    [pollUnit, poll, { TELEGRAM_MIGRATION_NO_DROP: '1', HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay.token') }],
-  ]) {
-    for (const key of ['HQ_RELAY_TOKEN', 'SECOND_BRAIN_MCP_TOKEN', 'HILBERT_ALLOW_UNCONFINED_TEST', 'CLAUDE_COMMAND', 'OLLAMA_BASE_URL'])
-      check(!Object.hasOwn(env, key), `${name}: forbidden ${key}`);
-    for (const [key, value] of Object.entries({ ...shared, ...expected }))
-      check(env[key] === value, `${name}: ${key} drift`);
-    for (const key of Object.keys(disk))
-      check(env[key] === disk[key], `${name}: live environment differs from hilbert.env`);
-    for (const key of optionalEnvKeys)
-      check(Object.hasOwn(disk, key) || !Object.hasOwn(env, key), `${name}: ${key} drift`);
+      HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay-ro.token') }, 'hilbert.env');
+    verifyLiveEnvironment(pollUnit, poll, disk, { ...shared,
+      TELEGRAM_MIGRATION_NO_DROP: '1', HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay.token') }, 'hilbert.env');
+    check(disk.ASSISTANT_BEARER?.trim(), 'missing production bearer');
+    return owner;
   }
+  check(pollDisk && typeof pollDisk === 'object', 'missing split poll.env');
+  const coreEnvPath = join(home, '.config/hilbert-prod/hilbert.env');
+  const pollEnvPath = join(home, '.config/hilbert-prod/poll.env');
+  check(core.IVA_ENV_FILE === coreEnvPath, 'core IVA_ENV_FILE drift');
+  check(poll.IVA_ENV_FILE === pollEnvPath, 'poll IVA_ENV_FILE drift');
+  for (const key of Object.keys(pollDisk))
+    check(!POLL_FORBIDDEN_MODEL_KEY.test(key), `poll.env: forbidden model/provider key ${key}`);
+  for (const key of Object.keys(poll))
+    check(!POLL_FORBIDDEN_MODEL_KEY.test(key), `poll: forbidden model/provider key ${key}`);
+  const owner = ownerRoute(disk);
+  const relay = join(home, '.config/hilbert-v4');
+  verifyLiveEnvironment(coreUnit, core, disk, {
+    IVA_ENV_FILE: coreEnvPath,
+    ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
+    WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: '3600000', LOCAL_ASR_URL: base + '44130',
+    SECOND_BRAIN_MCP_URL: base + '18743/mcp', SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, 'sb-mcp.token'),
+    HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay-ro.token'),
+  }, 'hilbert.env');
+  verifyLiveEnvironment(pollUnit, poll, pollDisk, {
+    IVA_ENV_FILE: pollEnvPath,
+    ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
+    TELEGRAM_MIGRATION_NO_DROP: '1', HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay.token'),
+  }, 'poll.env');
   check(disk.ASSISTANT_BEARER?.trim(), 'missing production bearer');
   return owner;
 }
@@ -164,6 +199,49 @@ export function pollerProof(newCopy, config, owner) {
     'poller /new model drift');
   check(config?.provider === owner.provider && config.providerLabel === owner.provider &&
     config.model === owner.model && config.providerIsValid === true, 'poller /model model drift');
+}
+
+export function coreModelConfigProof(config, owner) {
+  check(config?.provider === owner.provider && config.providerLabel === owner.provider &&
+    config.model === owner.model && config.providerIsValid === true && config.line === owner.line,
+    'Core loopback model-config drift');
+  const serialized = JSON.stringify(config);
+  check(!serialized.includes('"apiKey"') && !serialized.includes('"key":') &&
+    !/(?:"(?:api[_-]?key|token|secret|password)"\s*:)/iu.test(serialized),
+    'Core loopback model-config leaked secret fields');
+}
+
+export async function probeCoreModelConfig(root, coreEnv, owner, fetchImpl = fetch) {
+  const { TELEGRAM_MODEL_CONFIG_ROUTE } = await import(moduleAt(root, 'agent/lib/telegram-model-config-route.ts'));
+  const host = (coreEnv.ASSISTANT_HOST || (base + (coreEnv.PORT || coreEnv.IVA_PORT || '8723'))).replace(/\/$/u, '');
+  const response = await fetchImpl(host + TELEGRAM_MODEL_CONFIG_ROUTE, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-telegram-bot-api-secret-token': coreEnv.TELEGRAM_WEBHOOK_SECRET_TOKEN || '',
+    },
+    body: JSON.stringify({ action: 'get' }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000),
+  });
+  check(response.status === 200, `unexpected model-config HTTP status ${response.status}`);
+  const payload = await response.json();
+  check(payload?.ok === true && payload.config, 'Core loopback model-config failed');
+  coreModelConfigProof(payload.config, owner);
+  return payload.config;
+}
+
+export function probeHubPoller(root, livePollEnv, owner) {
+  const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { currentResetCopy } from './scripts/poller/control.ts';
+    import { currentConfig } from './scripts/poller/wizards.ts';
+    const copy = await currentResetCopy('/new');
+    const config = await currentConfig();
+    process.stdout.write(JSON.stringify([copy.complete, config]));
+  `], { cwd: root, env: { ...livePollEnv, HILBERT_HUB_MODE: livePollEnv.HILBERT_HUB_MODE || '1' },
+    encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const [newCopy, config] = JSON.parse(output);
+  pollerProof(newCopy, config, owner);
 }
 
 // Fresh process: config.ts snapshots IVA_ENV_FILE at module initialization. Use
@@ -307,6 +385,7 @@ async function main() {
   const home = process.env.HOME;
   const root = join(home, 'projects/hilbert-runtime');
   const envPath = join(home, '.config/hilbert-prod/hilbert.env');
+  const pollEnvPath = join(home, '.config/hilbert-prod/poll.env');
   const state = runningUnits();
   const corePid = checkListener(state[coreUnit], 8723);
   const sandboxPid = checkListener(state[sandboxUnit], 8725);
@@ -316,17 +395,37 @@ async function main() {
   console.log('PASS: 8 active units, production enabled, no restarts or deleted mounts');
   const core = parseFields(text(`/proc/${corePid}/environ`), '\0');
   const poll = parseFields(text(`/proc/${pollPid}/environ`), '\0');
-  // Refuse a pre-cutover runtime before attempting to open any credentials.
-  check(core.IVA_ENV_FILE === envPath && poll.IVA_ENV_FILE === envPath, 'IVA_ENV_FILE drift');
-  const contents = privateFile(envPath);
-  execFileSync(join(process.cwd(), 'ops/hilbert/check-prod-env.sh'), [], { stdio: 'pipe', timeout: 8000 });
-  check(privateFile(envPath) === contents, 'hilbert.env changed during validation');
-  const disk = parseEnv(contents);
-  const owner = envProof(home, core, poll, disk);
-  probePoller(root, poll, owner);
-  console.log('PASS: unified env, /new & /model match hilbert.env');
+  let disk;
+  let owner;
+  if (splitEnvMode(core, poll)) {
+    check(core.IVA_ENV_FILE === envPath && poll.IVA_ENV_FILE === pollEnvPath, 'IVA_ENV_FILE drift');
+    const coreContents = privateFile(envPath);
+    const pollContents = privateFile(pollEnvPath);
+    const checkEnv = join(process.cwd(), 'ops/hilbert/check-prod-env.sh');
+    execFileSync(checkEnv, ['--hub-mode'], { stdio: 'pipe', timeout: 8000 });
+    execFileSync(checkEnv, ['--hub-poll'], { stdio: 'pipe', timeout: 8000 });
+    check(privateFile(envPath) === coreContents && privateFile(pollEnvPath) === pollContents,
+      'prod env changed during validation');
+    disk = parseEnv(coreContents);
+    const pollDisk = parseEnv(pollContents);
+    owner = envProof(home, core, poll, disk, pollDisk);
+    await probeCoreModelConfig(root, core, owner);
+    probeHubPoller(root, poll, owner);
+    console.log('PASS: split env, Core loopback model-config & /new match hilbert.env');
+  } else {
+    // Refuse a pre-cutover runtime before attempting to open any credentials.
+    check(core.IVA_ENV_FILE === envPath && poll.IVA_ENV_FILE === envPath, 'IVA_ENV_FILE drift');
+    const contents = privateFile(envPath);
+    execFileSync(join(process.cwd(), 'ops/hilbert/check-prod-env.sh'), [], { stdio: 'pipe', timeout: 8000 });
+    check(privateFile(envPath) === contents, 'hilbert.env changed during validation');
+    disk = parseEnv(contents);
+    owner = envProof(home, core, poll, disk);
+    probePoller(root, poll, owner);
+    console.log('PASS: unified env, /new & /model match hilbert.env');
+  }
   await probeIntegrations(root, core);
   console.log('PASS: ASR and authenticated Second Brain initialize');
+  const envSnapshot = privateFile(envPath);
   await liveTurn('prod', join(home, '.local/state/hilbert-prod/data'), disk.ASSISTANT_BEARER, owner);
   console.log(`PASS: production owner ${owner.provider} model matches hilbert.env (${owner.transport})`);
   const sandboxData = join(home, '.local/state/hilbert-sandbox/shared/data');
@@ -334,7 +433,7 @@ async function main() {
   await liveTurn('owner', sandboxData, sandboxBearer);
   console.log('PASS: sandbox owner antigravity/gemini-4-neon/acp');
   await liveTurn('guest_dm', sandboxData, sandboxBearer);
-  check(privateFile(envPath) === contents, 'hilbert.env changed during live turns');
+  check(privateFile(envPath) === envSnapshot, 'hilbert.env changed during live turns');
   const final = runningUnits();
   for (const name of units) check(state[name].MainPID === final[name].MainPID, `${name}: PID changed`);
   check(corePid === checkListener(final[coreUnit], 8723) && sandboxPid === checkListener(final[sandboxUnit], 8725), 'Core listener changed');

@@ -580,3 +580,58 @@ void test("queue and steer both decline bypass for corrupt, busy, stale, pending
     assert.deepEqual(reactions(free.calls), [[sequence, emoji("👍")]]);
   }
 });
+
+void test("telegram channel wires the authenticated model-config route", async (t) => {
+  const routeEnvDir = tempDir("hilbert-model-config-route-");
+  const envPath = join(routeEnvDir, "hilbert.env");
+  writeFileSync(
+    envPath,
+    "MODEL_PROVIDER=opencode\nOPENCODE_MODEL=deepseek-v4.1-flash\nOPENCODE_API_KEY=sk-secret\n",
+    { mode: 0o600 },
+  );
+  const previousEnvFile = process.env.IVA_ENV_FILE;
+  const previousHub = process.env.HILBERT_HUB_MODE;
+  process.env.IVA_ENV_FILE = envPath;
+  delete process.env.HILBERT_HUB_MODE;
+  t.after(() => {
+    if (previousEnvFile === undefined) delete process.env.IVA_ENV_FILE;
+    else process.env.IVA_ENV_FILE = previousEnvFile;
+    if (previousHub === undefined) delete process.env.HILBERT_HUB_MODE;
+    else process.env.HILBERT_HUB_MODE = previousHub;
+  });
+  const channel = createTelegramChannel({ env: () => ({ ...process.env }) });
+  const route = channel.routes.find(
+    (r) =>
+      r.transport !== "websocket" &&
+      r.path === "/eve/v1/telegram/model-config",
+  );
+  assert.ok(route && route.transport !== "websocket");
+  const request = (token: string) =>
+    new Request("http://127.0.0.1/eve/v1/telegram/model-config", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": token,
+      },
+      body: JSON.stringify({ action: "get" }),
+    });
+  const unauthorized = await route.handler(
+    request("wrong"),
+    undefined as never,
+  );
+  assert.equal(unauthorized.status, 401);
+  const authorized = await route.handler(
+    request(secret),
+    undefined as never,
+  );
+  assert.equal(authorized.status, 200);
+  const payload = (await authorized.json()) as {
+    ok: boolean;
+    config: { provider: string; model: string; availableProviders: Array<{ id: string }> };
+  };
+  assert.equal(payload.ok, true);
+  assert.equal(payload.config.provider, "opencode");
+  assert.equal(payload.config.model, "deepseek-v4.1-flash");
+  assert.ok(payload.config.availableProviders.some((p) => p.id === "antigravity"));
+  assert.equal(JSON.stringify(payload).includes("sk-secret"), false);
+});

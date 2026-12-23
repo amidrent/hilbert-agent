@@ -130,6 +130,10 @@ import {
   TELEGRAM_COMPACT_ROUTE,
 } from "../lib/telegram-compact-route.ts";
 import {
+  handleTelegramModelConfigRequest,
+  TELEGRAM_MODEL_CONFIG_ROUTE,
+} from "../lib/telegram-model-config-route.ts";
+import {
   handleAcceptedTelegramWebhook,
   preparePeerBotWebhookRequest,
   TELEGRAM_ACCEPTANCE_ROUTE,
@@ -1303,6 +1307,12 @@ export function createTelegramChannel(
           req,
           args,
           (id) => compactTelegramSession(id),
+          getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN,
+        ),
+      ),
+      POST(TELEGRAM_MODEL_CONFIG_ROUTE, (req) =>
+        handleTelegramModelConfigRequest(
+          req,
           getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN,
         ),
       ),

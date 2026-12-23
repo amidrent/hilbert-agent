@@ -37,6 +37,9 @@ import {
 } from "#lib/error-humanizer.ts";
 import { claimInterruptedTap, turnQuestion } from "#lib/turn-question.ts";
 import { readEnvFresh } from "../lib/env-file.ts";
+import { isTransientNetworkError } from "../lib/transient-fetch.ts";
+import { SAFE_MODEL_SUMMARY } from "../../packages/model-config/index.ts";
+import { getCoreModelConfig, isHubMode } from "./model-config-client.ts";
 import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
 import {
   configuredTelegramBots,
@@ -60,6 +63,7 @@ import {
   pollerOwnerSet,
   log,
   resolveCoreServiceUnit,
+  sleep,
 } from "./config.ts";
 import { downloadTelegramFile, edit, reply, sc, tg } from "./transport.ts";
 import { chatKey } from "./offset.ts";
@@ -88,6 +92,7 @@ import {
   handleModelCmd,
   handleThinkCmd,
   handleWizardCallback,
+  resetCopyWithModel,
   resetMessageCopy,
 } from "./wizards.ts";
 import { createMenu } from "../lib/menu/index.ts";
@@ -1517,10 +1522,42 @@ async function replyConfirmed(io: ControlIo, chatId: number, text: string) {
 }
 
 // /menu — open the nested settings menu (out-of-band; errors consumed, never reach eve).
-async function openMenu({ chatId, from }: ControlCommand) {
-  await menu
-    .open(chatId, from)
-    .catch((e: unknown) => log("menu error:", errorDetails(e).message));
+// Transient `fetch failed` drops are retried twice (300ms/800ms) while no menu message is
+// tracked; if every attempt fails the owner gets a guaranteed error reply instead of silence.
+const MENU_RETRY_DELAYS_MS = [300, 800] as const;
+
+async function openMenu({ chatId, from, io }: ControlCommand) {
+  let lastError: unknown;
+  for (
+    let attempt = 0;
+    attempt <= MENU_RETRY_DELAYS_MS.length;
+    attempt += 1
+  ) {
+    try {
+      await menu.open(chatId, from);
+      return true;
+    } catch (e: unknown) {
+      lastError = e;
+      if (flows.get(chatId, from)?.msgId) return true;
+      if (!isTransientNetworkError(e)) break;
+      if (attempt < MENU_RETRY_DELAYS_MS.length) {
+        await sleep(MENU_RETRY_DELAYS_MS[attempt]);
+        if (flows.get(chatId, from)?.msgId) return true;
+      }
+    }
+  }
+  log("menu error:", errorDetails(lastError).message);
+  await io
+    .replyImpl(
+      chatId,
+      tr(
+        "⚠️ Couldn't open the menu because of a temporary network error — please try /menu again in a moment.",
+        "⚠️ Не удалось открыть меню из-за временного сбоя сети — попробуй /menu ещё раз чуть позже.",
+      ),
+    )
+    .catch((e: unknown) =>
+      log("menu fallback reply failed:", errorDetails(e).message),
+    );
   return true;
 }
 
@@ -1673,7 +1710,25 @@ async function answerPendingRetry(
 }
 
 // Same live source as /model. Exposed for a read-only post-deploy check.
+// Hub mode reads Core loopback (hilbert.env) and never poll.env model keys.
 export async function currentResetCopy(cmd: string) {
+  if (isHubMode()) {
+    try {
+      const config = await getCoreModelConfig();
+      const line =
+        typeof config.line === "string" && config.line.trim()
+          ? config.line
+          : SAFE_MODEL_SUMMARY.line;
+      const contextWindow =
+        typeof config.contextWindow === "number"
+          ? config.contextWindow
+          : SAFE_MODEL_SUMMARY.contextWindow;
+      return resetCopyWithModel(cmd, { line, contextWindow });
+    } catch (e: unknown) {
+      log("model config get failed:", errorDetails(e).message);
+      return resetCopyWithModel(cmd, SAFE_MODEL_SUMMARY);
+    }
+  }
   return resetMessageCopy(cmd, await readEnvFresh(ENV_PATH));
 }
 
