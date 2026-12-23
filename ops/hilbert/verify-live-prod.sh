@@ -105,9 +105,11 @@ const ownerProviders = {
   openrouter: ['OpenRouter', 'openai-compatible'], opencode: ['OpenCode', 'openai-compatible'],
   custom: ['Custom', 'openai-compatible'], ollama: ['Ollama', 'openai-compatible'],
 };
-function ownerRoute(disk) {
+function ownerRoute(disk, hubMode = false) {
   const provider = disk.MODEL_PROVIDER;
   check(Object.hasOwn(ownerProviders, provider), 'invalid MODEL_PROVIDER');
+  if (hubMode)
+    check(['opencode', 'openrouter', 'custom'].includes(provider), 'invalid MODEL_PROVIDER');
   const [label, transport] = ownerProviders[provider];
   const raw = disk[`${provider.toUpperCase()}_MODEL`];
   // Both the runtime and /model strip the legacy OpenCode UI prefix.
@@ -135,6 +137,12 @@ const POLL_FORBIDDEN_MODEL_KEY =
 
 export function splitEnvMode(core, poll) {
   return Boolean(poll.IVA_ENV_FILE && core.IVA_ENV_FILE && poll.IVA_ENV_FILE !== core.IVA_ENV_FILE);
+}
+
+export function runtimeRoot(home, core, poll) {
+  return join(home, splitEnvMode(core, poll)
+    ? 'projects/hilbert-runtime/current'
+    : 'projects/hilbert-runtime');
 }
 
 function verifyLiveEnvironment(name, env, disk, expected, forbiddenMessage) {
@@ -167,6 +175,8 @@ export function envProof(home, core, poll, disk, pollDisk = null) {
     return owner;
   }
   check(pollDisk && typeof pollDisk === 'object', 'missing split poll.env');
+  check(core.HILBERT_HUB_MODE === '1', 'core HILBERT_HUB_MODE drift');
+  check(poll.HILBERT_HUB_MODE === '1', 'poll HILBERT_HUB_MODE drift');
   const coreEnvPath = join(home, '.config/hilbert-prod/hilbert.env');
   const pollEnvPath = join(home, '.config/hilbert-prod/poll.env');
   check(core.IVA_ENV_FILE === coreEnvPath, 'core IVA_ENV_FILE drift');
@@ -175,19 +185,20 @@ export function envProof(home, core, poll, disk, pollDisk = null) {
     check(!POLL_FORBIDDEN_MODEL_KEY.test(key), `poll.env: forbidden model/provider key ${key}`);
   for (const key of Object.keys(poll))
     check(!POLL_FORBIDDEN_MODEL_KEY.test(key), `poll: forbidden model/provider key ${key}`);
-  const owner = ownerRoute(disk);
+  const owner = ownerRoute(disk, true);
   const relay = join(home, '.config/hilbert-v4');
   verifyLiveEnvironment(coreUnit, core, disk, {
     IVA_ENV_FILE: coreEnvPath,
     ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
-    WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: '3600000', LOCAL_ASR_URL: base + '44130',
+    WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: '3600000', HILBERT_HUB_MODE: '1',
     SECOND_BRAIN_MCP_URL: base + '18743/mcp', SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, 'sb-mcp.token'),
     HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay-ro.token'),
   }, 'hilbert.env');
   verifyLiveEnvironment(pollUnit, poll, pollDisk, {
     IVA_ENV_FILE: pollEnvPath,
     ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
-    TELEGRAM_MIGRATION_NO_DROP: '1', HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay.token'),
+    TELEGRAM_MIGRATION_NO_DROP: '1', HILBERT_HUB_MODE: '1',
+    HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay.token'),
   }, 'poll.env');
   check(disk.ASSISTANT_BEARER?.trim(), 'missing production bearer');
   return owner;
@@ -232,13 +243,14 @@ export async function probeCoreModelConfig(root, coreEnv, owner, fetchImpl = fet
 }
 
 export function probeHubPoller(root, livePollEnv, owner) {
+  check(livePollEnv.HILBERT_HUB_MODE === '1', 'poll HILBERT_HUB_MODE drift');
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
     import { currentResetCopy } from './scripts/poller/control.ts';
     import { currentConfig } from './scripts/poller/wizards.ts';
     const copy = await currentResetCopy('/new');
     const config = await currentConfig();
     process.stdout.write(JSON.stringify([copy.complete, config]));
-  `], { cwd: root, env: { ...livePollEnv, HILBERT_HUB_MODE: livePollEnv.HILBERT_HUB_MODE || '1' },
+  `], { cwd: root, env: livePollEnv,
     encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
   const [newCopy, config] = JSON.parse(output);
   pollerProof(newCopy, config, owner);
@@ -268,8 +280,11 @@ async function getJson(url, init = {}) {
 export async function probeIntegrations(root, liveCoreEnv) {
   check(!Object.hasOwn(liveCoreEnv, 'SECOND_BRAIN_MCP_TOKEN'), 'inline SECOND_BRAIN_MCP_TOKEN forbidden');
   const url = liveCoreEnv.SECOND_BRAIN_MCP_URL;
-  check(url === base + '18743/mcp' && liveCoreEnv.LOCAL_ASR_URL === base + '44130', 'integration URL drift');
-  check((await getJson(liveCoreEnv.LOCAL_ASR_URL + '/healthz')).ok === true, 'ASR unhealthy');
+  check(url === base + '18743/mcp', 'integration URL drift');
+  if (liveCoreEnv.LOCAL_ASR_URL !== undefined) {
+    check(liveCoreEnv.LOCAL_ASR_URL === base + '44130', 'integration URL drift');
+    check((await getJson(liveCoreEnv.LOCAL_ASR_URL + '/healthz')).ok === true, 'ASR unhealthy');
+  }
   const expected = privateFile(liveCoreEnv.SECOND_BRAIN_MCP_TOKEN_FILE);
   const { callSecondBrain } = await import(moduleAt(root, 'agent/tools/second_brain.ts'));
   // readToken is private to the real tool. Observe its actual MCP initialize
@@ -383,21 +398,22 @@ export async function liveTurn(role, data, bearer, owner) {
 
 async function main() {
   const home = process.env.HOME;
-  const root = join(home, 'projects/hilbert-runtime');
   const envPath = join(home, '.config/hilbert-prod/hilbert.env');
   const pollEnvPath = join(home, '.config/hilbert-prod/poll.env');
   const state = runningUnits();
   const corePid = checkListener(state[coreUnit], 8723);
   const sandboxPid = checkListener(state[sandboxUnit], 8725);
   const pollPid = state[pollUnit].MainPID;
+  const core = parseFields(text(`/proc/${corePid}/environ`), '\0');
+  const poll = parseFields(text(`/proc/${pollPid}/environ`), '\0');
+  const root = runtimeRoot(home, core, poll);
   for (const pid of [corePid, pollPid])
     check(realpathSync(`/proc/${pid}/cwd`) === realpathSync(root), 'wrong production runtime');
   console.log('PASS: 8 active units, production enabled, no restarts or deleted mounts');
-  const core = parseFields(text(`/proc/${corePid}/environ`), '\0');
-  const poll = parseFields(text(`/proc/${pollPid}/environ`), '\0');
   let disk;
   let owner;
   if (splitEnvMode(core, poll)) {
+    check(core.HILBERT_HUB_MODE === '1' && poll.HILBERT_HUB_MODE === '1', 'hub mode drift');
     check(core.IVA_ENV_FILE === envPath && poll.IVA_ENV_FILE === pollEnvPath, 'IVA_ENV_FILE drift');
     const coreContents = privateFile(envPath);
     const pollContents = privateFile(pollEnvPath);

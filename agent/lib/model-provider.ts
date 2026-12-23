@@ -208,6 +208,22 @@ export function missingModelMessage(name: ModelProviderName): string {
   return `MODEL_PROVIDER=${name} requires ${MODEL_PROVIDERS[name].modelVar} — run: iva config`;
 }
 
+// D-150 banned model ids (local copy: agent/ must not import scripts/ or packages
+// outside its authored seam). Matched case-insensitively after trim, both raw and
+// after the OpenCode UI prefix is stripped.
+const BANNED_MODEL_IDS = new Set([
+  "deepseek-v4-pro",
+  "opencode-go/deepseek-v4-pro",
+]);
+
+function rejectBannedModel(model: string): string {
+  if (BANNED_MODEL_IDS.has(model.trim().toLowerCase()))
+    throw new Error(
+      `Model ${JSON.stringify(model)} is banned (D-150) — run: iva config`,
+    );
+  return model;
+}
+
 // Одно правило чтения на ОБЕ модели провайдера — текстовую и vision. Разными их делает
 // только дефолт, поэтому он и приходит аргументом: две копии этой функции разъехались бы
 // ровно так же, как раньше расходились три ответа на одну строку .env.
@@ -217,12 +233,13 @@ function configuredModel(
   fallback: string | null,
 ): string {
   const configured = (raw ?? "").trim();
+  rejectBannedModel(configured);
   // Эндпоинт OpenCode ждёт bare-ID — срезаем внутренний UI-префикс "opencode-go/"
   // из дефолта и старых .env. Срез идёт ДО проверки на пустоту: голый "opencode-go/"
   // тоже «не задано», а не пустое имя модели в запросе.
   const stripped =
     name === "opencode" ? configured.replace(/^opencode-go\//, "") : configured;
-  if (stripped) return stripped;
+  if (stripped) return rejectBannedModel(stripped);
   // Дефолта нет — значит переменная обязательна, и «не задано» здесь громкий отказ, а не
   // тихая подстановка.
   if (fallback === null) throw new Error(missingModelMessage(name));

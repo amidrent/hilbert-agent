@@ -17,6 +17,7 @@ import {
   type AntigravityEnv,
 } from "./antigravity-cli-status.ts";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "../../packages/antigravity-command/index.ts";
+import { isBannedModel } from "../../packages/model-config/index.ts";
 import {
   CANONICAL_REASONING_EFFORTS,
   FALLBACK_REASONING_EFFORTS,
@@ -335,7 +336,7 @@ const optionsFor = (
   provider: string,
   models: readonly string[],
 ): ModelOption[] =>
-  models.map((id) => {
+  models.filter((id) => !isBannedModel(id)).map((id) => {
     const claude = provider === "claude";
     const antigravity = provider === "antigravity";
     const label = claude
@@ -375,7 +376,7 @@ const validOptions = (provider: string, entries: unknown): ModelOption[] => {
         "provider returned a malformed model entry",
       );
     }
-    if (seen.has(id)) continue;
+    if (seen.has(id) || isBannedModel(id)) continue;
     seen.add(id);
     options.push({
       id,

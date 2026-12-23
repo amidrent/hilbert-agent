@@ -25,6 +25,7 @@ import {
   projectSkillForHilbertScope,
   grantGroupAccess,
   grantGuestAccess,
+  hasStaleSessionVaults,
   isCanonicalCrossHostScopeVault,
   isNonOwnerAuth,
   isToolAllowedForHilbertScope,
@@ -677,6 +678,10 @@ void test("normalizeSessionVaultsDir rewrites only changed files atomically 0600
   const externalBefore = readFileSync(external, "utf8");
   writeFileSync(join(sessionsDir, "notes.txt"), "not a session");
 
+  assert.equal(hasStaleSessionVaults(sessionsDir, env), true);
+  const ownerBeforeDryRun = readFileSync(ownerFile, "utf8");
+  assert.equal(normalizeSessionVaultsDir(sessionsDir, env, { dryRun: true }), 3);
+  assert.equal(readFileSync(ownerFile, "utf8"), ownerBeforeDryRun);
   const normalized = normalizeSessionVaultsDir(sessionsDir, env);
   assert.equal(normalized, 3);
   for (const [file, scope] of [
@@ -704,4 +709,5 @@ void test("normalizeSessionVaultsDir rewrites only changed files atomically 0600
     [],
   );
   assert.equal(normalizeSessionVaultsDir(sessionsDir, env), 0);
+  assert.equal(hasStaleSessionVaults(sessionsDir, env), false);
 });

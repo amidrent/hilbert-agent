@@ -10,6 +10,7 @@ import {
   antigravityReasoningLevels,
   probeAntigravityModel,
 } from "./antigravity-cli-status.ts";
+import { isBannedModel } from "../../packages/model-config/index.ts";
 
 type OpenRouterErrorReason = (body: unknown, status: number) => unknown;
 type ModelSelection = {
@@ -81,6 +82,12 @@ export async function probeOpenRouterModel(
     errorReason,
   }: { fetchFn?: typeof fetch; errorReason?: OpenRouterErrorReason } = {},
 ): Promise<{ id: string; reasoningLevels: string[]; answered: boolean }> {
+  if (isBannedModel(model))
+    throw new ModelValidationError(
+      "banned_model",
+      `model ${model.trim()} is banned (D-150)`,
+      { status: 400 },
+    );
   let response: Response;
   try {
     response = await fetchFn(`${CATALOG.openrouter.base}/chat/completions`, {
@@ -225,7 +232,14 @@ function selectionOf(provider: unknown, model: unknown): string {
       "invalid provider or model selection",
     );
   }
-  return model.trim();
+  const selected = model.trim();
+  if (isBannedModel(selected))
+    throw new ModelValidationError(
+      "banned_model",
+      `model ${selected} is banned (D-150)`,
+      { status: 400 },
+    );
+  return selected;
 }
 
 /** Свой эндпоинт без адреса проверять негде — и это отказ конфигурации, а не сети. */

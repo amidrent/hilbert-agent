@@ -1256,7 +1256,9 @@ async function askKeyOrShowModels(
     st.awaitText = { kind: "apikey", secret: true, data: {} };
     st.step = "awaiting_key";
     // Свой эндпоинт может стоять без авторизации — тогда ключа нет и спрашивать нечего.
-    const optional = cat.auth === "key-optional";
+    // В hub-mode Custom всё равно обязан иметь CUSTOM_API_KEY (check-prod-env --hub-mode),
+    // поэтому кнопку «Без ключа» показываем только standalone-установке.
+    const optional = cat.auth === "key-optional" && !isHubMode();
     const lines = [
       `# ${tr("🧠 Model", "🧠 Модель")}`,
       tr(
@@ -1945,7 +1947,8 @@ function onWizardChg(st: WizardState): Promise<boolean> {
 }
 
 async function onWizardNokey(st: WizardState): Promise<boolean> {
-  if (CATALOG[st.provider]?.auth !== "key-optional") return false;
+  if (isHubMode() || CATALOG[st.provider]?.auth !== "key-optional")
+    return false;
   st.awaitText = null;
   st.pendingKey = null;
   st.dropKey = true;

@@ -475,3 +475,44 @@ test("OpenCode Responses validation rejects protocol errors instead of falling b
     /Invalid OPENCODE_PROTOCOL/,
   );
 });
+
+test("D-150 banned models are rejected fail-closed before any provider I/O", async () => {
+  let calls = 0;
+  const fetchFn = async () => {
+    calls += 1;
+    return response({ data: [{ id: "live/model" }] });
+  };
+  const providers = ["ollama", "opencode", "openrouter", "custom", "codex", "claude", "antigravity"] as const;
+  for (const provider of providers) {
+    for (const banned of ["deepseek-v4-pro", "opencode-go/deepseek-v4-pro", " DeepSeek-V4-Pro "]) {
+      await assert.rejects(
+        validateModelSelection(
+          {
+            provider,
+            model: banned,
+            key: "k",
+            base: provider === "custom" ? "https://api.example.com/v1" : undefined,
+          },
+          {
+            fetchFn,
+            listCodexCatalog: async () => {
+              calls += 1;
+              return [{ id: "live/model", reasoningLevels: [] }];
+            },
+            probeClaude: async (model) => {
+              calls += 1;
+              return { id: model, reasoningLevels: [] };
+            },
+            probeAntigravity: async () => {
+              calls += 1;
+              return { ok: true };
+            },
+          },
+        ),
+        (error) => error instanceof ModelValidationError && error.code === "banned_model",
+        `${provider}/${banned}`,
+      );
+    }
+  }
+  assert.equal(calls, 0);
+});

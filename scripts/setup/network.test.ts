@@ -253,3 +253,27 @@ test(`telegramUsers: one entry per sender id, in order of first message, never t
   );
   assert.deepEqual(telegramUsers(undefined, "-"), []);
 });
+
+test("modelIds filters D-150 banned models from fetched provider catalogs", async () => {
+  assert.deepEqual(
+    modelIds({
+      data: [
+        { id: "deepseek-v4-pro" },
+        { id: "opencode-go/deepseek-v4-pro" },
+        { id: "DeepSeek-V4-Pro" },
+        { id: "deepseek-v4.1-flash" },
+      ],
+    }),
+    ["deepseek-v4.1-flash"],
+  );
+  const body = () =>
+    Response.json({
+      data: [
+        { id: "deepseek-v4-pro" },
+        { id: "deepseek-v4.1-flash" },
+        { id: "kimi-k3" },
+      ],
+    });
+  assert.deepEqual(await checks(body).net.ollamaModels("k"), ["deepseek-v4.1-flash", "kimi-k3"]);
+  assert.deepEqual(await checks(body).net.opencodeModels("k"), ["deepseek-v4.1-flash", "kimi-k3"]);
+});

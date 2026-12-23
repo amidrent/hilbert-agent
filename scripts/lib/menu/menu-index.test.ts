@@ -164,8 +164,12 @@ function setup({ allowed = new Set(["20"]) }: { allowed?: Set<string> } = {}) {
       Promise.resolve(thinkCalls.push({ chatId, from, opts })),
   };
   const menu = createMenu({ flows, tg, deps, screens });
+  const openState = async (chatId = 10, userId = "20") => {
+    assert.equal(await menu.open(chatId, userId), true);
+    return flows.get(chatId, userId)!;
+  };
   return {
-    menu,
+    menu: { ...menu, openState },
     flows,
     tg,
     calls,
@@ -198,7 +202,7 @@ const cb = (
 
 test("open рисует root, заводит menu-стейт и шлёт новое rich-сообщение", async () => {
   const { menu, flows, calls } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   assert.equal(st.flow, "menu");
   assert.equal(st.screen, "r");
   assert.ok(st.msgId); // sendRichMessage выдал message_id
@@ -208,7 +212,7 @@ test("open рисует root, заводит menu-стейт и шлёт нов�
 
 test("грамматика: одноаргументный data-верб уходит в screen.on(verb, args)", async () => {
   const { menu, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   await menu.onCallback(
     cb("iva_menu:srch:set:tavily", { messageId: st.msgId }),
   );
@@ -221,14 +225,14 @@ test("грамматика: одноаргументный data-верб ухо�
 
 test("грамматика: многоаргументный верб q:<i>:<v> разбирается в args=[i,v]", async () => {
   const { menu, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   await menu.onCallback(cb("iva_menu:chr:q:3:1", { messageId: st.msgId }));
   assert.deepEqual(log.on.at(-1), { sid: "chr", verb: "q", args: ["3", "1"] });
 });
 
 test("data-верб возвращает явный false/true proof экранного обработчика", async () => {
   const { menu, screens } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   screens.core.on = () => false;
   assert.equal(
     await menu.onCallback(cb("iva_menu:core:fin", { messageId: st.msgId })),
@@ -243,7 +247,7 @@ test("data-верб возвращает явный false/true proof экран�
 
 test("навигация o переключает st.screen и рендерит целевой экран", async () => {
   const { menu, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   log.render.length = 0;
   await menu.onCallback(cb("iva_menu:st:o", { messageId: st.msgId }));
   assert.equal(st.screen, "st");
@@ -252,7 +256,7 @@ test("навигация o переключает st.screen и рендерит 
 
 test("pg меняет страницу того же экрана", async () => {
   const { menu } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   await menu.onCallback(cb("iva_menu:sk:pg:2", { messageId: st.msgId }));
   assert.equal(st.screen, "sk");
   assert.equal(st.page, 2);
@@ -261,7 +265,7 @@ test("pg меняет страницу того же экрана", async () => 
 test("NAV-верб o/pg/rf снимает ждущий ввод (awaitText=null)", async () => {
   for (const data of ["iva_menu:ub:o", "iva_menu:sk:pg:1", "iva_menu:st:rf"]) {
     const { menu } = setup();
-    const st = await menu.open(10, "20");
+    const st = await menu.openState();
     st.awaitText = { kind: "demo", secret: true, data: {} }; // экран поставил ожидание ключа
     await menu.onCallback(cb(data, { messageId: st.msgId }));
     assert.equal(st.awaitText, null, `${data} должен снять awaitText`);
@@ -270,7 +274,7 @@ test("NAV-верб o/pg/rf снимает ждущий ввод (awaitText=null)
 
 test("после NAV-верба обычное сообщение НЕ перехватывается и НЕ удаляется", async () => {
   const { menu, calls } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   st.screen = "ub";
   st.awaitText = { kind: "demo", secret: true, data: {} };
   await menu.onCallback(cb("iva_menu:ub:o", { messageId: st.msgId })); // «Отмена»/«Назад» = o
@@ -355,7 +359,7 @@ test("stale: нет стейта, data-верб -> «устарело» (editMes
 
 test("stale: msgId mismatch на data-верб -> «устарело», экран не тронут", async () => {
   const { menu, log, calls } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   await menu.onCallback(
     cb("iva_menu:srch:set:tavily", { messageId: st.msgId + 1 }),
   );
@@ -374,7 +378,7 @@ test("stale: msgId mismatch на data-верб -> «устарело», экра
 
 test("stale: msgId mismatch на o-верб -> усыновляет новое сообщение (новый msgId)", async () => {
   const { menu, flows } = setup();
-  await menu.open(10, "20");
+  assert.equal(await menu.open(10, "20"), true);
   await menu.onCallback(cb("iva_menu:st:o", { messageId: 777 }));
   const st = flows.get(10, "20");
   assert.ok(st);
@@ -387,7 +391,7 @@ test("stale: msgId mismatch на o-верб -> усыновляет новое �
 // вытесняется, а следующий обычный текст удаляется и поглощается.
 test("kind из прототипа texts не делает экран владельцем ожидания", async () => {
   const { menu, flows, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   st.screen = "srch";
   st.awaitText = { kind: "constructor", secret: true, data: {} };
   const liveMsgId = st.msgId;
@@ -402,7 +406,7 @@ test("kind из прототипа texts не делает экран владе
 
 test("allowlist: чужой тап ack-нут и проглочен — без диспатча, стейт не тронут", async () => {
   const { menu, flows, calls, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   const r = await menu.onCallback(
     cb("iva_menu:srch:set:tavily", { from: "999", messageId: st.msgId }),
   );
@@ -421,7 +425,7 @@ test("allowlist пуст: любой тап проглочен", async () => {
 
 test("close r:x снимает стейт и убирает кнопки из текста (edit без reply_markup)", async () => {
   const { menu, flows, calls } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   await menu.onCallback(cb("iva_menu:r:x", { messageId: st.msgId }));
   assert.equal(flows.get(10, "20"), null);
   const lastEdit = calls.filter((c) => c.method === "editMessageText").at(-1);
@@ -447,7 +451,7 @@ test("close без стейта: правит тапнутое сообщени�
 
 test("handoff mdl/thk зовёт визарды с msgId текущего меню", async () => {
   const { menu, modelCalls, thinkCalls } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   await menu.onCallback(cb("iva_menu:mdl", { messageId: st.msgId }));
   assert.deepEqual(modelCalls.at(-1), {
     chatId: 10,
@@ -464,7 +468,7 @@ test("handoff mdl/thk зовёт визарды с msgId текущего мен
 
 test("onText secret: удаляет сообщение ПЕРВЫМ, затем зовёт texts-обработчик экрана", async () => {
   const { menu, calls, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   st.screen = "srch";
   st.awaitText = { kind: "demo", secret: true, data: {} };
   await menu.onText(
@@ -485,7 +489,7 @@ test("onText secret: удаляет сообщение ПЕРВЫМ, затем 
 
 test("onText не-secret: сообщение НЕ удаляется, обработчик зван", async () => {
   const { menu, calls, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   st.screen = "core";
   st.awaitText = { kind: "demo", secret: false, data: {} };
   await menu.onText(
@@ -503,7 +507,7 @@ test("onText не-secret: сообщение НЕ удаляется, обраб
 
 test("onText: команда прерывает ожидание (flows.end), обработчик НЕ зван", async () => {
   const { menu, flows, log } = setup();
-  const st = await menu.open(10, "20");
+  const st = await menu.openState();
   st.screen = "srch";
   st.awaitText = { kind: "demo", secret: true, data: {} };
   await menu.onText(
@@ -522,7 +526,7 @@ test("onText: команда прерывает ожидание (flows.end), о
 test("group text cannot mutate a pending menu setting", async () => {
   for (const chatType of ["group", "supergroup", "channel", undefined]) {
     const { menu, calls, log } = setup();
-    const st = await menu.open(-10, "20");
+    const st = await menu.openState(-10, "20");
     st.screen = "srch";
     st.awaitText = { kind: "demo", secret: true, data: {} };
 

@@ -85,7 +85,7 @@ function setupMenuEnv() {
         (m) => m.method === "sendMessage" || m.method === "editMessageText",
       )?.text ?? "";
 
-  return { dataDir, menu, messages, scCalls, launched, lastText };
+  return { dataDir, menu, flows, messages, scCalls, launched, lastText };
 }
 
 async function writeDemoPlugin(dataDir: string, trusted: boolean) {
@@ -191,10 +191,11 @@ if (mode === "status") {
 }
 
 test("untrusted plugin discloses commands and refuses to run status/actions until trusted", async () => {
-  const { dataDir, menu, lastText } = setupMenuEnv();
+  const { dataDir, menu, flows, lastText } = setupMenuEnv();
   await writeDemoPlugin(dataDir, false);
 
-  const st = await menu.open(10, "42");
+  assert.equal(await menu.open(10, "42"), true);
+  const st = flows.get(10, "42")!;
   const tap = (data: string) =>
     menu.onCallback({
       id: `cb-${data}`,
@@ -218,10 +219,11 @@ test("trusted plugin runs status with narrow env, updates live select field, res
   const prevTg = process.env.TELEGRAM_BOT_TOKEN;
   process.env.TELEGRAM_BOT_TOKEN = "must-not-leak-to-plugin";
   try {
-    const { dataDir, menu, lastText, scCalls } = setupMenuEnv();
+    const { dataDir, menu, flows, lastText, scCalls } = setupMenuEnv();
     await writeDemoPlugin(dataDir, true);
 
-    const st = await menu.open(10, "42");
+    assert.equal(await menu.open(10, "42"), true);
+  const st = flows.get(10, "42")!;
     const tap = (data: string) =>
       menu.onCallback({
         id: `cb-${data}`,
@@ -276,7 +278,7 @@ test("trusted plugin runs status with narrow env, updates live select field, res
 });
 
 test("Marketplace list shows cards and triggers install-menu via launchIva, and recover opens plugin card", async () => {
-  const { dataDir, menu, lastText, launched } = setupMenuEnv();
+  const { dataDir, menu, flows, lastText, launched } = setupMenuEnv();
   const cacheDir = marketplaceMenuCacheDir(
     dataDir,
     marketplaceSlug(DEFAULT_MARKETPLACE),
@@ -314,7 +316,8 @@ test("Marketplace list shows cards and triggers install-menu via launchIva, and 
     }),
   );
 
-  const st = await menu.open(10, "42");
+  assert.equal(await menu.open(10, "42"), true);
+  const st = flows.get(10, "42")!;
   const tap = (data: string) =>
     menu.onCallback({
       id: `cb-${data}`,

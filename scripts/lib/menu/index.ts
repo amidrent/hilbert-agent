@@ -74,6 +74,11 @@ type MenuFlows = {
     text: string,
     rows?: Array<MenuButton[]>,
   ): Promise<void>;
+  screenWithResult?(
+    state: MenuState,
+    text: string,
+    rows?: Array<MenuButton[]>,
+  ): Promise<boolean>;
   end(state: MenuState, text: string): Promise<void>;
 };
 type TelegramTransport = (
@@ -263,12 +268,15 @@ export function createMenu({
     return typeof handler === "function" ? texts[kind] : undefined;
   }
 
-  async function renderScreen(st: MenuState) {
+  async function renderScreen(st: MenuState): Promise<boolean> {
     const mod = screenAt(st.screen);
-    if (!mod || typeof mod.render !== "function") return;
+    if (!mod || typeof mod.render !== "function") return false;
     const view = await mod.render(st, ctx);
-    if (!view) return;
+    if (!view) return false;
+    if (typeof flows.screenWithResult === "function")
+      return await flows.screenWithResult(st, view.text, view.rows);
     await flows.screen(st, view.text, view.rows);
+    return true;
   }
 
   // "iva_menu:srch:set:tavily" -> { sid:"srch", verb:"set", args:["tavily"] }.
@@ -555,7 +563,7 @@ export function createMenu({
     chatId: TelegramId,
     userId: TelegramId,
     opts: OpenOptions = {},
-  ) {
+  ): Promise<boolean> {
     ctx.lang = getLang();
     const uid = String(userId);
     const st = flows.start(chatId, uid, "menu", {
@@ -563,8 +571,7 @@ export function createMenu({
       page: 0,
       msgId: opts.msgId ?? null,
     });
-    await renderScreen(st);
-    return st;
+    return await renderScreen(st);
   }
 
   return { open, onCallback, onText };

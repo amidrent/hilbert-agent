@@ -1533,17 +1533,21 @@ async function openMenu({ chatId, from, io }: ControlCommand) {
     attempt <= MENU_RETRY_DELAYS_MS.length;
     attempt += 1
   ) {
+    let retryable: boolean;
     try {
-      await menu.open(chatId, from);
-      return true;
+      const opened = await menu.open(chatId, from);
+      if (opened) return true;
+      lastError = new Error("menu delivery failed");
+      retryable = true;
     } catch (e: unknown) {
       lastError = e;
+      retryable = isTransientNetworkError(e);
+    }
+    if (flows.get(chatId, from)?.msgId) return true;
+    if (!retryable) break;
+    if (attempt < MENU_RETRY_DELAYS_MS.length) {
+      await sleep(MENU_RETRY_DELAYS_MS[attempt]);
       if (flows.get(chatId, from)?.msgId) return true;
-      if (!isTransientNetworkError(e)) break;
-      if (attempt < MENU_RETRY_DELAYS_MS.length) {
-        await sleep(MENU_RETRY_DELAYS_MS[attempt]);
-        if (flows.get(chatId, from)?.msgId) return true;
-      }
     }
   }
   log("menu error:", errorDetails(lastError).message);

@@ -13,7 +13,9 @@ import {
   HUB_ALLOWED_PROVIDERS,
   isBannedModel,
   isHubAllowedProvider,
+  isValidEnvLiteralValue,
   isValidHttpsBaseUrl,
+  isValidHubModelId,
   ModelConfigError,
   modelSummaryFor,
   parseEnvText,
@@ -73,6 +75,7 @@ void test("HTTPS base validation mirrors the hub-mode production policy", () => 
     "https://api.example.com:8443/v1",
     "https://api.example.com/v1///",
     "https://127.0.0.1:8443/v1",
+    "https://api.example.com/v1_comma,colon:plus+equals=at",
   ])
     assert.equal(isValidHttpsBaseUrl(valid), true, valid);
   for (const invalid of [
@@ -80,15 +83,46 @@ void test("HTTPS base validation mirrors the hub-mode production policy", () => 
     "http://api.example.com/v1",
     "ftp://api.example.com/v1",
     "https://user:pass@api.example.com/v1",
+    "https://user@api.example.com/v1",
+    "https://api.example.com/v1?x=1",
+    "https://api.example.com/v1#frag",
+    "https://api.example.com/%31/v1",
+    "https://api.example.com/v1 with space",
+    "https://api.example.com/v1\n",
     "https://api.example.com:0/v1",
     "https://api.example.com:99999/v1",
     "https://-bad.example.com/v1",
     "https://999.1.1.1/v1",
+    "https://127.1/v1",
+    "https://0x7f000001/v1",
+    "https://2130706433/v1",
+    "https://0177.0.0.1/v1",
     " https://api.example.com/v1",
     "https://api.example.com/v1 ",
     "not-a-url",
   ])
     assert.equal(isValidHttpsBaseUrl(invalid), false, invalid);
+});
+
+void test("env literal and hub model id validators match check-prod-env.sh", () => {
+  for (const valid of ["sk-key_1", "a.b,c:d@e+f/g-h", "token=value"])
+    assert.equal(isValidEnvLiteralValue(valid), true, valid);
+  for (const invalid of ["", "has space", "bad\nline", "quote'", "hash#", "percent%", "star*", "юникод"])
+    assert.equal(isValidEnvLiteralValue(invalid), false, invalid);
+  for (const valid of ["deepseek-v4.1-flash", "opencode-go/kimi-k3", "vendor/model:tag_1", "a".repeat(128)])
+    assert.equal(isValidHubModelId(valid), true, valid);
+  for (const invalid of [
+    "",
+    "a".repeat(129),
+    "bad model",
+    "bad?model",
+    "bad%model",
+    "deepseek-v4-pro",
+    " DeepSeek-V4-Pro ",
+    "opencode-go/deepseek-v4-pro",
+    "OPENCODE-GO/DEEPSEEK-V4-PRO",
+  ])
+    assert.equal(isValidHubModelId(invalid), false, invalid);
 });
 
 void test("buildModelConfigView defaults to opencode and exposes no secret values", () => {
@@ -211,7 +245,7 @@ void test("fetchHttpModelOptions loads live HTTP catalogs, strips banned models,
   );
 });
 
-void test("checkHttpProviderKey uses /key for OpenRouter and only rejects 401/403", async () => {
+void test("checkHttpProviderKey only confirms 2xx, rejects 401/403 with 400 and other failures as upstream 502", async () => {
   const urls: string[] = [];
   const ok = await checkHttpProviderKey("openrouter", "sk-key", {
     fetchFn: async (input, init) => {
@@ -222,25 +256,50 @@ void test("checkHttpProviderKey uses /key for OpenRouter and only rejects 401/40
   });
   assert.deepEqual(ok, { ok: true });
   assert.deepEqual(urls, ["https://openrouter.ai/api/v1/key"]);
-  // Network flake keeps the lenient accept policy.
-  assert.deepEqual(
-    await checkHttpProviderKey("opencode", "sk-key", {
-      fetchFn: async () => {
-        throw new TypeError("fetch failed");
-      },
-    }),
-    { ok: true },
-  );
-  await assert.rejects(
-    () =>
-      checkHttpProviderKey("opencode", "sk-secret", {
-        fetchFn: async () => okJson({}, 403),
-      }),
-    (e: unknown) =>
-      e instanceof ModelConfigError &&
-      e.code === "auth_rejected" &&
-      !e.message.includes("sk-secret"),
-  );
+  for (const status of [401, 403])
+    await assert.rejects(
+      () =>
+        checkHttpProviderKey("opencode", "sk-secret", {
+          fetchFn: async () => okJson({}, status),
+        }),
+      (e: unknown) =>
+        e instanceof ModelConfigError &&
+        e.code === "auth_rejected" &&
+        e.status === 400 &&
+        !e.message.includes("sk-secret"),
+      String(status),
+    );
+  for (const status of [404, 429, 500, 502]) {
+    await assert.rejects(
+      () =>
+        checkHttpProviderKey("opencode", "sk-secret", {
+          fetchFn: async () => okJson({}, status),
+        }),
+      (e: unknown) =>
+        e instanceof ModelConfigError &&
+        e.code === "upstream_error" &&
+        e.status === 502 &&
+        !e.message.includes("sk-secret"),
+      String(status),
+    );
+  }
+  for (const error of [
+    new TypeError("fetch failed"),
+    Object.assign(new Error("timed out"), { name: "TimeoutError" }),
+  ])
+    await assert.rejects(
+      () =>
+        checkHttpProviderKey("opencode", "sk-secret", {
+          fetchFn: async () => {
+            throw error;
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ModelConfigError &&
+        e.code === "upstream_error" &&
+        e.status === 502 &&
+        !e.message.includes("sk-secret"),
+    );
 });
 
 void test("validateHttpModelSelection rejects banned models and validates HTTP providers", async () => {

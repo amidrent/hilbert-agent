@@ -305,7 +305,8 @@ test("createMenu engine navigates from root into every one of the 16 legacy item
       },
     });
 
-    const st = await menu.open(10, "42");
+    assert.equal(await menu.open(10, "42"), true);
+    const st = flows.get(10, "42")!;
     assert.equal(st.screen, "r");
 
     const tap = (data: string) =>

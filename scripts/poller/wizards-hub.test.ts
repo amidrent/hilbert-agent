@@ -302,6 +302,18 @@ test("hub custom uses Core base and preserves existing key/base when saving unch
   assert.equal(readFileSync(pollEnvPath, "utf8"), stalePollEnv);
 });
 
+test("hub custom missing key hides No key button and rejects the nokey callback", async () => {
+  const custom = coreState.availableProviders.find((p) => p.id === "custom")!;
+  custom.hasKey = false;
+  const { chat, st } = seed("provider");
+  assert.equal(await tap(chat, "iva_model:prov:custom"), true);
+  assert.equal(st.step, "awaiting_key");
+  assert.doesNotMatch(lastEdit(), /iva_model:nokey/u);
+  assert.equal(await tap(chat, "iva_model:nokey"), false);
+  assert.equal(st.step, "awaiting_key");
+  assert.notEqual((st as unknown as { dropKey?: boolean }).dropKey, true);
+});
+
 test("hub missing key verification routes through Core check-key and sends entered key on save", async () => {
   const opencode = coreState.availableProviders.find((p) => p.id === "opencode")!;
   opencode.hasKey = false;

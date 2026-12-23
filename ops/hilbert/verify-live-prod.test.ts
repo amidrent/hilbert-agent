@@ -34,6 +34,7 @@ const gate = await import(`data:text/javascript;base64,${Buffer.from(source).toS
   mountProof(raw: string): void;
   envProof(home: string, core: Fields, poll: Fields, disk: Fields, pollDisk?: Fields | null): Owner;
   splitEnvMode(core: Fields, poll: Fields): boolean;
+  runtimeRoot(home: string, core: Fields, poll: Fields): string;
   coreModelConfigProof(config: CoreModelConfig, owner: Owner): void;
   probeCoreModelConfig(
     root: string,
@@ -438,7 +439,7 @@ function splitEnvironment(t: TestContext, route: Route = {
     HOME: home,
     IVA_ENV_FILE: coreEnvPath,
     ASSISTANT_DATA_DIR: join(home, ".local/state/hilbert-prod/data"),
-    LOCAL_ASR_URL: "http://127.0.0.1:44130",
+    HILBERT_HUB_MODE: "1",
     WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: "3600000",
     SECOND_BRAIN_MCP_URL: "http://127.0.0.1:18743/mcp",
     SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, "sb-mcp.token"),
@@ -458,6 +459,7 @@ function splitEnvironment(t: TestContext, route: Route = {
     IVA_ENV_FILE: pollEnvPath,
     ASSISTANT_DATA_DIR: join(home, ".local/state/hilbert-prod/data"),
     TELEGRAM_MIGRATION_NO_DROP: "1",
+    HILBERT_HUB_MODE: "1",
     HQ_RELAY_TOKEN_FILE: join(relay, "hq-relay.token"),
   };
   writeFileSync(coreEnvPath, Object.entries(coreDisk).map(([k, v]) => `${k}=${v}\n`).join(""), { mode: 0o600 });
@@ -594,5 +596,71 @@ void test("split hub poller proof checks /new and model config against owner", (
   assert.throws(
     () => gate.pollerProof("Модель: OpenCode · deepseek-v4.1-flash", { ...config, provider: "ollama" }, owner),
     /\/model/u,
+  );
+});
+
+void test("split runtime root is projects/hilbert-runtime/current; unified keeps release root", (t) => {
+  const f = splitEnvironment(t);
+  assert.equal(
+    gate.runtimeRoot(f.home, f.core, f.poll),
+    join(f.home, "projects/hilbert-runtime/current"),
+  );
+  assert.equal(
+    gate.runtimeRoot(f.home, f.core, { ...f.poll, IVA_ENV_FILE: f.core.IVA_ENV_FILE }),
+    join(f.home, "projects/hilbert-runtime"),
+  );
+});
+
+void test("split envProof requires HILBERT_HUB_MODE=1 on core and poll and in probeHubPoller", (t) => {
+  const f = splitEnvironment(t);
+  const owner = gate.envProof(f.home, f.core, f.poll, f.coreDisk, f.pollDisk);
+  const { HILBERT_HUB_MODE: _coreHub, ...coreNoHub } = f.core;
+  const { HILBERT_HUB_MODE: _pollHub, ...pollNoHub } = f.poll;
+  for (const bad of [coreNoHub, { ...f.core, HILBERT_HUB_MODE: "0" }, { ...f.core, HILBERT_HUB_MODE: "" }])
+    assert.throws(
+      () => gate.envProof(f.home, bad, f.poll, f.coreDisk, f.pollDisk),
+      /HILBERT_HUB_MODE drift/u,
+    );
+  for (const bad of [pollNoHub, { ...f.poll, HILBERT_HUB_MODE: "0" }, { ...f.poll, HILBERT_HUB_MODE: "" }])
+    assert.throws(
+      () => gate.envProof(f.home, f.core, bad, f.coreDisk, f.pollDisk),
+      /HILBERT_HUB_MODE drift/u,
+    );
+  for (const bad of [pollNoHub, { ...f.poll, HILBERT_HUB_MODE: "0" }])
+    assert.throws(
+      () => gate.probeHubPoller(process.cwd(), bad as Fields, owner),
+      /HILBERT_HUB_MODE drift/u,
+    );
+});
+
+void test("split envProof enforces hub provider allowlist and does not require LOCAL_ASR_URL", (t) => {
+  const f = splitEnvironment(t, {
+    provider: "openrouter",
+    model: "openai/gpt-5.1",
+    transport: "openai-compatible",
+  });
+  assert.equal(Object.hasOwn(f.core, "LOCAL_ASR_URL"), false);
+  assert.equal(gate.envProof(f.home, f.core, f.poll, f.coreDisk, f.pollDisk).provider, "openrouter");
+  for (const provider of ["ollama", "codex", "claude", "antigravity"])
+    assert.throws(
+      () =>
+        gate.envProof(
+          f.home,
+          f.core,
+          f.poll,
+          { ...f.coreDisk, MODEL_PROVIDER: provider },
+          f.pollDisk,
+        ),
+      /invalid MODEL_PROVIDER/u,
+      provider,
+    );
+});
+
+void test("unified envProof still requires LOCAL_ASR_URL", (t) => {
+  const { home, core, poll, disk } = environment(t);
+  const { LOCAL_ASR_URL: _asr, ...coreNoAsr } = core;
+  assert.throws(
+    () => gate.envProof(home, coreNoAsr, poll, disk),
+    /LOCAL_ASR_URL drift/u,
   );
 });

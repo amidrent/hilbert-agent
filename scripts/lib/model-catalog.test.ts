@@ -20,6 +20,7 @@ import {
   fetchModelOptions,
 } from "./model-catalog.ts";
 import { modelSummary } from "./model-summary.ts";
+import { isBannedModel } from "../../packages/model-config/index.ts";
 
 // Каталог — вторая половина шва: по нему строятся кнопки /model, мастер и `iva doctor`
 // (они грузятся на инсталле, где agent/ может не быть, ADR-0003), а принимает значение
@@ -439,4 +440,37 @@ test("property: modelSummary returns a summary or the typed context-window error
     ),
     { numRuns: 500 },
   );
+});
+
+test("D-150 banned models are filtered from live HTTP catalogs and static lists", async () => {
+  for (const provider of ["ollama", "opencode"] as const) {
+    const options = await fetchModelOptions(provider, "k", {
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: "deepseek-v4-pro" },
+              { id: "opencode-go/deepseek-v4-pro" },
+              { id: "DeepSeek-V4-Pro" },
+              { id: "glm-5.2" },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    assert.deepEqual(options.map((option) => option.id), ["glm-5.2"], provider);
+  }
+  const custom = await fetchModelOptions("custom", "k", {
+    base: "https://api.example.com/v1",
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          data: [{ id: "deepseek-v4-pro" }, { id: "vendor/model" }],
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.deepEqual(custom.map((option) => option.id), ["vendor/model"]);
+  const openrouter = await fetchModelOptions("openrouter", "unused");
+  assert.equal(openrouter.some((option) => isBannedModel(option.id)), false);
 });

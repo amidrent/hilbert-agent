@@ -3593,3 +3593,65 @@ test("currentResetCopy in hub mode reads Core loopback and falls back safely wit
     else process.env.IVA_ENV_FILE = previousEnv;
   }
 });
+
+test("/menu retries false delivery results and sends fallback reply after exhaustion", async () => {
+  dropFlow();
+  let attempts = 0;
+  const replies: Array<[number | undefined, string]> = [];
+  await withBotApi(
+    () => {
+      attempts += 1;
+      return { ok: false, description: "not delivered" };
+    },
+    async () => {
+      assert.equal(
+        await handleControl(textUpdate(9610, "/menu"), {
+          replyImpl: async (chatId, text) => {
+            replies.push([chatId, text]);
+            return { message_id: 10 };
+          },
+        }),
+        true,
+      );
+    },
+  );
+  assert.equal(attempts, 3);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0]?.[0], 7);
+  assert.match(String(replies[0]?.[1]), /temporary network|временн/u);
+  dropFlow();
+});
+
+test("/menu stops after one false attempt when the flow already has a tracked msgId", async () => {
+  dropFlow();
+  let attempts = 0;
+  const replies: Array<[number | undefined, string]> = [];
+  const originalStart = flows.start;
+  flows.start = ((...args: Parameters<typeof flows.start>) => {
+    attempts += 1;
+    const st = originalStart.apply(flows, args);
+    st.msgId = 555;
+    return st;
+  }) as typeof flows.start;
+  try {
+    await withBotApi(
+      () => ({ ok: false, description: "not delivered" }),
+      async () => {
+        assert.equal(
+          await handleControl(textUpdate(9611, "/menu"), {
+            replyImpl: async (chatId, text) => {
+              replies.push([chatId, text]);
+              return { message_id: 11 };
+            },
+          }),
+          true,
+        );
+      },
+    );
+  } finally {
+    flows.start = originalStart;
+    dropFlow();
+  }
+  assert.equal(attempts, 1);
+  assert.equal(replies.length, 0);
+});

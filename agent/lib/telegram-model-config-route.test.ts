@@ -1,6 +1,14 @@
 /* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns registration; test doubles return promises. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -277,7 +285,7 @@ void test("custom in hub mode requires HTTPS base and non-empty key; key is neve
     provider: "custom",
     key: "super-secret-key",
   });
-  assert.equal(check.status, 502);
+  assert.equal(check.status, 400);
   assert.equal(check.json.code, "auth_rejected");
   assert.equal(check.text.includes("super-secret-key"), false);
 });
@@ -348,4 +356,288 @@ void test("get falls back to process.env only when IVA_ENV_FILE does not exist",
   const config = response.json.config as Record<string, unknown>;
   assert.equal(config.provider, "openrouter");
   assert.equal(config.model, "openai/gpt-5.1");
+});
+
+void test("check-key returns 400 on auth rejection and 502 on upstream errors without echoing keys", async (t) => {
+  fixture(
+    t,
+    [
+      "MODEL_PROVIDER=opencode",
+      "OPENCODE_MODEL=deepseek-v4.1-flash",
+      "OPENCODE_API_KEY=sk-existing",
+    ].join("\n") + "\n",
+  );
+  process.env.HILBERT_HUB_MODE = "1";
+  let mode: "auth" | "upstream" | "network" = "auth";
+  t.mock.method(globalThis, "fetch", async () => {
+    if (mode === "network") throw new TypeError("fetch failed");
+    return jsonResponse({}, mode === "auth" ? 401 : 500);
+  });
+  const cases: Array<["auth" | "upstream" | "network", number, string]> = [
+    ["auth", 400, "auth_rejected"],
+    ["upstream", 502, "upstream_error"],
+    ["network", 502, "upstream_error"],
+  ];
+  for (const [nextMode, status, code] of cases) {
+    mode = nextMode;
+    const res = await call({
+      action: "check-key",
+      provider: "opencode",
+      key: "sk-probe-secret",
+    });
+    assert.equal(res.status, status, nextMode);
+    assert.equal(res.json.code, code, nextMode);
+    assert.equal(res.text.includes("sk-probe-secret"), false, nextMode);
+  }
+});
+
+void test("think save validates active selection and hub invariants without touching hilbert.env", async (t) => {
+  const { envPath } = fixture(
+    t,
+    [
+      "MODEL_PROVIDER=custom",
+      "CUSTOM_MODEL=vendor/model",
+      "CUSTOM_BASE_URL=https://api.example.com/v1",
+      "CUSTOM_API_KEY=custom-secret",
+      "HELPER_MODEL=helper-model",
+    ].join("\n") + "\n",
+  );
+  process.env.HILBERT_HUB_MODE = "1";
+  const validEnv = readFileSync(envPath, "utf8");
+  for (const body of [
+    {
+      action: "save",
+      flow: "think",
+      provider: "opencode",
+      model: "deepseek-v4.1-flash",
+      effort: "high",
+    },
+    {
+      action: "save",
+      flow: "think",
+      provider: "custom",
+      model: "other/model",
+      effort: "high",
+    },
+  ]) {
+    const res = await call(body);
+    assert.equal(res.status, 409, res.text);
+    assert.equal(res.json.code, "stale_selection");
+    assert.equal(readFileSync(envPath, "utf8"), validEnv);
+  }
+  const cases: Array<{ env: string; model: string; code: string }> = [
+    {
+      env: validEnv.replace("CUSTOM_MODEL=vendor/model", "CUSTOM_MODEL=deepseek-v4-pro"),
+      model: "deepseek-v4-pro",
+      code: "banned_model",
+    },
+    {
+      env: validEnv.replace("HELPER_MODEL=helper-model", "HELPER_MODEL=deepseek-v4-pro"),
+      model: "vendor/model",
+      code: "banned_model",
+    },
+    {
+      env: validEnv.replace("CUSTOM_MODEL=vendor/model", "CUSTOM_MODEL=vendor/model?bad"),
+      model: "vendor/model?bad",
+      code: "invalid_model",
+    },
+    {
+      env: validEnv.replace("CUSTOM_API_KEY=custom-secret", "CUSTOM_API_KEY=bad key"),
+      model: "vendor/model",
+      code: "invalid_key",
+    },
+    {
+      env: validEnv.replace("CUSTOM_API_KEY=custom-secret\n", ""),
+      model: "vendor/model",
+      code: "missing_key",
+    },
+    {
+      env: validEnv.replace(
+        "CUSTOM_BASE_URL=https://api.example.com/v1",
+        "CUSTOM_BASE_URL=https://api.example.com/v1?x=1",
+      ),
+      model: "vendor/model",
+      code: "invalid_base",
+    },
+  ];
+  for (const item of cases) {
+    writeFileSync(envPath, item.env, { mode: 0o600 });
+    const webfetch = t.mock.method(globalThis, "fetch", async () =>
+      assert.fail("invalid think save must not reach the network"),
+    );
+    const res = await call({
+      action: "save",
+      flow: "think",
+      provider: "custom",
+      model: item.model,
+      effort: "high",
+    });
+    assert.equal(res.status, 400, item.code);
+    assert.equal(res.json.code, item.code, res.text);
+    assert.equal(readFileSync(envPath, "utf8"), item.env, item.code);
+    webfetch.mock.restore();
+  }
+});
+
+void test("hub save parity: accepted saves pass check-prod-env.sh --hub-mode and rejected saves leave file byte-for-byte", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "model-config-hub-check-"));
+  const config = join(home, ".config/hilbert-prod");
+  const tokens = join(home, ".config/hilbert-v4");
+  for (const dir of [config, tokens]) mkdirSync(dir, { recursive: true });
+  for (const name of ["hq-relay-ro", "hq-relay", "sb-mcp", "tg-delivery"])
+    writeFileSync(join(tokens, name + ".token"), name, { mode: 0o600 });
+  const envPath = join(config, "hilbert.env");
+  writeFileSync(
+    envPath,
+    [
+      "HILBERT_PRIMARY_BOT_ID=1",
+      "OWNER_USER_ID=1",
+      "TELEGRAM_ALLOWED_USER_IDS=1",
+      "ASSISTANT_BEARER=test",
+      "TELEGRAM_WEBHOOK_SECRET_TOKEN=test",
+      "MODEL_PROVIDER=opencode",
+      "OPENCODE_MODEL=deepseek-v4.1-flash",
+      "OPENCODE_API_KEY=sk-test",
+      `SECOND_BRAIN_MCP_TOKEN_FILE=${join(tokens, "sb-mcp.token")}`,
+      "SECOND_BRAIN_MCP_URL=http://127.0.0.1:18743/mcp",
+      "HQ_RELAY_URL=http://127.0.0.1:18742",
+    ].join("\n") + "\n",
+    { mode: 0o600 },
+  );
+  const previous = {
+    IVA_ENV_FILE: process.env.IVA_ENV_FILE,
+    HILBERT_HUB_MODE: process.env.HILBERT_HUB_MODE,
+  };
+  process.env.IVA_ENV_FILE = envPath;
+  process.env.HILBERT_HUB_MODE = "1";
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+  const checkEnv = join(
+    import.meta.dirname,
+    "..",
+    "..",
+    "ops",
+    "hilbert",
+    "check-prod-env.sh",
+  );
+  const runCheck = () =>
+    spawnSync(checkEnv, ["--hub-mode"], {
+      env: { HOME: home, PATH: process.env.PATH },
+      encoding: "utf8",
+    });
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("opencode.ai"))
+      return jsonResponse({
+        data: [{ id: "deepseek-v4.1-flash" }, { id: "kimi-k3" }],
+      });
+    if (url.includes("openrouter.ai"))
+      return jsonResponse({
+        choices: [{ message: { content: "pong", tool_calls: [] } }],
+      });
+    if (url.includes("api.example.com"))
+      return jsonResponse({ data: [{ id: "vendor/model" }] });
+    return jsonResponse({}, 500);
+  });
+
+  const accepted = [
+    {
+      action: "save",
+      flow: "model",
+      provider: "opencode",
+      model: "deepseek-v4.1-flash",
+      helperSame: true,
+      effort: "high",
+    },
+    {
+      action: "save",
+      flow: "model",
+      provider: "openrouter",
+      model: "openai/gpt-5.1",
+      key: "or-key",
+      effort: "low",
+    },
+    {
+      action: "save",
+      flow: "model",
+      provider: "custom",
+      model: "vendor/model",
+      key: "custom-key",
+      base: "https://api.example.com/v1",
+      effort: null,
+    },
+    {
+      action: "save",
+      flow: "think",
+      provider: "custom",
+      model: "vendor/model",
+      effort: "high",
+    },
+  ];
+  for (const body of accepted) {
+    const res = await call(body);
+    assert.equal(res.status, 200, res.text);
+    const check = runCheck();
+    assert.equal(check.status, 0, `${JSON.stringify(body)}: ${check.stdout}${check.stderr}`);
+  }
+
+  const beforeRejected = readFileSync(envPath, "utf8");
+  const rejected = [
+    {
+      action: "save",
+      flow: "model",
+      provider: "custom",
+      model: "vendor/model?bad",
+      key: "custom-key",
+      base: "https://api.example.com/v1",
+      effort: null,
+    },
+    {
+      action: "save",
+      flow: "model",
+      provider: "custom",
+      model: "vendor/model",
+      key: "custom-key",
+      base: "https://api.example.com/v1",
+      helperModel: "a".repeat(129),
+      effort: null,
+    },
+    {
+      action: "save",
+      flow: "model",
+      provider: "custom",
+      model: "vendor/model",
+      key: "custom-key",
+      base: "https://api.example.com/v1?x=1",
+      effort: null,
+    },
+    {
+      action: "save",
+      flow: "model",
+      provider: "custom",
+      model: "vendor/model",
+      key: "custom-key",
+      base: "https://127.1/v1",
+      effort: null,
+    },
+    {
+      action: "save",
+      flow: "model",
+      provider: "custom",
+      model: "vendor/model",
+      dropKey: true,
+      base: "https://api.example.com/v1",
+      effort: null,
+    },
+  ];
+  for (const body of rejected) {
+    const res = await call(body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(readFileSync(envPath, "utf8"), beforeRejected, JSON.stringify(body));
+  }
 });

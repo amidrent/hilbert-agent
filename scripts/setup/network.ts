@@ -1,6 +1,7 @@
 // Сетевые проверки мастера установки: ключи провайдеров, списки моделей, бот Telegram и
 // кто ему писал. `fetch` приходит параметром: в бою глобальный, в тестах подменный.
 import { probeOpenRouterModel } from "../lib/model-validation.ts";
+import { isBannedModel } from "../../packages/model-config/index.ts";
 import { openrouterErrReason } from "./openrouter.ts";
 import {
   C,
@@ -133,9 +134,12 @@ async function authRejection(
   }
 }
 
-/** ID моделей из ответа /models по алфавиту. */
+/** ID моделей из ответа /models по алфавиту (D-150 banned models filtered out). */
 export function modelIds(body: ModelListResponse): string[] {
-  return (body.data || []).map((model) => model.id).sort();
+  return (body.data || [])
+    .map((model) => model.id)
+    .filter((id) => !isBannedModel(id))
+    .sort();
 }
 
 async function ollamaModels(net: Net, key: string): Promise<string[]> {

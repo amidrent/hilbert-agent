@@ -12,7 +12,10 @@ import {
 } from "../poll-fence/preflight.ts";
 import { probeCoreReadiness } from "../poll-fence/readiness.ts";
 import { readRegularFile } from "../poll-fence/files.ts";
-import { normalizeSessionVaultsDir } from "../../../agent/lib/hilbert-scope.ts";
+import {
+  hasStaleSessionVaults,
+  normalizeSessionVaultsDir,
+} from "../../../agent/lib/hilbert-scope.ts";
 import { barrier, stage } from "./barrier.ts";
 import {
   fresh,
@@ -144,20 +147,32 @@ export async function finalizeEnable(
   home: string,
   enable: () => void | Promise<void>,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  run = ctl,
 ): Promise<number> {
+  // Keep the barrier_sha256 state untouched until enable succeeds.
   await enable();
   const config = join(home, ".config/hilbert-prod");
   const state = join(home, ".local/state");
   const coreEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
     ...(await load(join(config, "hilbert.env"))),
+    HILBERT_ENABLED: "1",
+    HILBERT_HUB_MODE: "1",
     ASSISTANT_DATA_DIR: join(state, "hilbert-prod/data"),
     ASSISTANT_VAULT_DIR: join(state, "hilbert-prod/vault"),
   };
-  return normalizeSessionVaultsDir(
-    join(state, "hilbert-prod/data/sessions"),
-    coreEnv,
-  );
+  const sessionsDir = join(state, "hilbert-prod/data/sessions");
+  if (!hasStaleSessionVaults(sessionsDir, coreEnv)) return 0;
+  // Quiesce all SessionManager writers before rewriting persisted session auth,
+  // then reload the normalized records by starting Core before the Poller.
+  run("stop", poll);
+  run("stop", core);
+  try {
+    return normalizeSessionVaultsDir(sessionsDir, coreEnv);
+  } finally {
+    run("start", core);
+    run("start", poll);
+  }
 }
 async function main() {
   process.umask(0o077);

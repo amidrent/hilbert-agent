@@ -975,3 +975,46 @@ test("property: only OpenCode strips the wizard prefix from the vision model too
     RUNS,
   );
 });
+
+test("D-150 banned models are rejected by runtime resolution case-insensitively and trimmed", () => {
+  const cases = [
+    ["ollama", "OLLAMA_MODEL"],
+    ["opencode", "OPENCODE_MODEL"],
+    ["openrouter", "OPENROUTER_MODEL"],
+    ["custom", "CUSTOM_MODEL"],
+  ] as const;
+  for (const [provider, modelVar] of cases) {
+    for (const banned of [
+      "deepseek-v4-pro",
+      " DeepSeek-V4-Pro ",
+      "opencode-go/deepseek-v4-pro",
+      "OPENCODE-GO/DEEPSEEK-V4-PRO",
+    ]) {
+      assert.throws(
+        () =>
+          resolveModelProvider({
+            MODEL_PROVIDER: provider,
+            [modelVar]: banned,
+          }),
+        /banned \(D-150\)/u,
+        `${provider}/${banned}`,
+      );
+    }
+  }
+  assert.throws(
+    () =>
+      resolveModelProvider({
+        MODEL_PROVIDER: "ollama",
+        OLLAMA_MODEL: "glm-5.2",
+        OLLAMA_VISION_MODEL: "deepseek-v4-pro",
+      }),
+    /banned \(D-150\)/u,
+  );
+  assert.equal(
+    resolveModelProvider({
+      MODEL_PROVIDER: "opencode",
+      OPENCODE_MODEL: "opencode-go/deepseek-v4.1-flash",
+    }).model,
+    "deepseek-v4.1-flash",
+  );
+});

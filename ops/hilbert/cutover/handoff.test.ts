@@ -351,7 +351,7 @@ test("unit limits, diagnostic policy, fail closed outside delegated core", () =>
 });
 
 
-test("stack -> enable keeps barrier_sha256 untouched until enablePoll, then normalizes scoped sessions", async (t) => {
+function sessionFixture(t: TestContext) {
   const oldMask = process.umask(0o077);
   t.after(() => {
     process.umask(oldMask);
@@ -370,6 +370,7 @@ test("stack -> enable keeps barrier_sha256 untouched until enablePoll, then norm
       "OWNER_USER_ID=1001",
       "TELEGRAM_ALLOWED_USER_IDS=1001,2002",
       "TELEGRAM_ALLOWED_GROUP_IDS=-100555",
+      "HILBERT_PRIMARY_BOT_ID=123456",
       "",
     ].join("\n"),
   );
@@ -390,16 +391,19 @@ test("stack -> enable keeps barrier_sha256 untouched until enablePoll, then norm
     },
   });
 
+  // Deliberately minimal operator env: no HILBERT_HUB_MODE or bot tokens.
   const scopeEnv: NodeJS.ProcessEnv = {
     OWNER_USER_ID: "1001",
     TELEGRAM_ALLOWED_USER_IDS: "1001,2002",
     TELEGRAM_ALLOWED_GROUP_IDS: "-100555",
+    HILBERT_PRIMARY_BOT_ID: "123456",
+    HILBERT_HUB_MODE: "1",
     ASSISTANT_DATA_DIR: data,
     ASSISTANT_VAULT_DIR: vault,
   };
   const principal = (scope: ReturnType<typeof buildHilbertScope>, botId = "123456") => ({
     authenticator: "telegram-webhook",
-    principalType: scope.role === "group" ? "user" : "user",
+    principalType: "user",
     issuer: scope.role === "group" ? `telegram:${scope.chatId}` : "telegram",
     principalId: scope.role === "group"
       ? `telegram:${scope.chatId}:${scope.userId}`
@@ -419,43 +423,177 @@ test("stack -> enable keeps barrier_sha256 untouched until enablePoll, then norm
   };
   const ownerScope = buildHilbertScope("owner", "1001", "1001", scopeEnv);
   const guestScope = buildHilbertScope("guest_dm", "2002", "2002", scopeEnv);
-  const groupScope = buildHilbertScope("group", "-100555", "7777", scopeEnv, true);
-  const ownerSource = "/source-host/srv/iva/vault";
-  const guestSource = "/source-host/srv/iva/data/scopes/dm-2002";
+  const ownerGroupScope = buildHilbertScope("group", "-100555", "1001", scopeEnv, false);
   const groupSource = "/source-host/srv/iva/data/scopes/group--100555";
-  write(join(sessions, "iva_owner.json"), { id: "iva_owner", auth: authWith(ownerScope, ownerSource) });
-  write(join(sessions, "iva_guest.json"), { id: "iva_guest", auth: authWith(guestScope, guestSource) });
-  write(join(sessions, "iva_group.json"), { id: "iva_group", auth: authWith(groupScope, groupSource) });
+  write(join(sessions, "iva_owner.json"), {
+    id: "iva_owner",
+    auth: authWith(ownerScope, "/source-host/srv/iva/vault"),
+  });
+  write(join(sessions, "iva_guest.json"), {
+    id: "iva_guest",
+    auth: authWith(guestScope, "/source-host/srv/iva/data/scopes/dm-2002"),
+  });
+  write(join(sessions, "iva_owner_group.json"), {
+    id: "iva_owner_group",
+    auth: authWith(ownerGroupScope, groupSource),
+  });
   const tamperedRaw = JSON.stringify({
     id: "iva_tampered",
     auth: authWith(ownerScope, "/source-host/srv/iva/vault/../vault"),
   });
   writeFileSync(join(sessions, "iva_tampered.json"), tamperedRaw, { mode: 0o644 });
-
-  // Stack phase signs the barrier over the destination state, including sessions.
-  const signed = await barrier(state, "1");
-  let shaBeforeEnablePoll: string | null = null;
-  const normalized = await finalizeEnable(
+  return {
     home,
+    state,
+    config,
+    data,
+    vault,
+    sessions,
+    ownerScope,
+    guestScope,
+    ownerGroupScope,
+    authWith,
+    tamperedRaw,
+    groupSource,
+  };
+}
+
+test("stack -> enable keeps barrier_sha256 untouched until enablePoll, then stops poll/core, normalizes, starts core/poll", async (t) => {
+  const f = sessionFixture(t);
+  const signed = await barrier(f.state, "1");
+  const calls: string[] = [];
+  let shaBeforeEnablePoll: string | null = null;
+  let ownerGroupVaultAtCoreStart: string | null = null;
+  const run = (...args: string[]) => {
+    calls.push(args.join(" "));
+    if (args[0] === "start" && args[1] === core) {
+      ownerGroupVaultAtCoreStart = JSON.parse(
+        readFileSync(join(f.sessions, "iva_owner_group.json"), "utf8"),
+      ).auth.current.attributes.hilbert_scope_vault;
+    }
+    return "";
+  };
+  const normalized = await finalizeEnable(
+    f.home,
     async () => {
       // Simulates the enable-phase checkState()/guard() immediately before enablePoll().
-      shaBeforeEnablePoll = (await barrier(state, "1")).sha256;
+      shaBeforeEnablePoll = (await barrier(f.state, "1")).sha256;
+      calls.push("enablePoll");
     },
-    { PATH: process.env.PATH },
+    {},
+    run,
   );
   assert.equal(shaBeforeEnablePoll, signed.sha256);
   assert.equal(normalized, 3);
+  assert.deepEqual(calls, [
+    "enablePoll",
+    `stop ${poll}`,
+    `stop ${core}`,
+    `start ${core}`,
+    `start ${poll}`,
+  ]);
+  assert.equal(
+    ownerGroupVaultAtCoreStart,
+    join(f.data, "scopes/group--100555"),
+  );
 
-  const read = (name: string) => JSON.parse(readFileSync(join(sessions, name), "utf8"));
-  assert.equal(read("iva_owner.json").auth.current.attributes.hilbert_scope_vault, vault);
+  const read = (name: string) =>
+    JSON.parse(readFileSync(join(f.sessions, name), "utf8"));
+  assert.equal(
+    read("iva_owner.json").auth.current.attributes.hilbert_scope_vault,
+    f.vault,
+  );
   assert.equal(
     read("iva_guest.json").auth.current.attributes.hilbert_scope_vault,
-    join(data, "scopes/dm-2002"),
+    join(f.data, "scopes/dm-2002"),
   );
   assert.equal(
-    read("iva_group.json").auth.current.attributes.hilbert_scope_vault,
-    join(data, "scopes/group--100555"),
+    read("iva_owner_group.json").auth.current.attributes.hilbert_scope_vault,
+    ownerGroupVaultAtCoreStart,
   );
-  assert.equal(readFileSync(join(sessions, "iva_tampered.json"), "utf8"), tamperedRaw);
-  assert.notEqual((await barrier(state, "1")).sha256, signed.sha256);
+  assert.equal(readFileSync(join(f.sessions, "iva_tampered.json"), "utf8"), f.tamperedRaw);
+  assert.notEqual((await barrier(f.state, "1")).sha256, signed.sha256);
+});
+
+test("session updated or deleted/reset before stop core is preserved and never resurrected", async (t) => {
+  const f = sessionFixture(t);
+  // Add another stale session; ownerGroup and extra stay stale after the race.
+  const extraSource = "/source-host/srv/iva/data/scopes/dm-2002";
+  write(join(f.sessions, "iva_extra.json"), {
+    id: "iva_extra",
+    auth: f.authWith(f.guestScope, extraSource),
+  });
+  const updated = {
+    id: "iva_owner",
+    marker: "updated-before-stop-core",
+    auth: f.authWith(f.ownerScope, f.ownerScope.vaultDir),
+  };
+  const updatedRaw = JSON.stringify(updated, null, 2);
+  let count = -1;
+  const run = (...args: string[]) => {
+    if (args[0] === "stop" && args[1] === core) {
+      // Simulate a concurrent turn commit and a /new reset racing up to the barrier.
+      writeFileSync(join(f.sessions, "iva_owner.json"), updatedRaw, { mode: 0o600 });
+      rmSync(join(f.sessions, "iva_guest.json"));
+    }
+    return "";
+  };
+  count = await finalizeEnable(f.home, () => {}, {}, run);
+  assert.equal(count, 2);
+  assert.equal(readFileSync(join(f.sessions, "iva_owner.json"), "utf8"), updatedRaw);
+  assert.equal(existsSync(join(f.sessions, "iva_guest.json")), false);
+  assert.equal(
+    JSON.parse(readFileSync(join(f.sessions, "iva_extra.json"), "utf8")).auth.current
+      .attributes.hilbert_scope_vault,
+    join(f.data, "scopes/dm-2002"),
+  );
+});
+
+test("failed enablePoll never calls stop/normalize and leaves barrier_sha256 unchanged", async (t) => {
+  const f = sessionFixture(t);
+  const signed = await barrier(f.state, "1");
+  const before = Object.fromEntries(
+    ["iva_owner.json", "iva_guest.json", "iva_owner_group.json", "iva_tampered.json"].map(
+      (name) => [name, readFileSync(join(f.sessions, name), "utf8")],
+    ),
+  );
+  const calls: string[] = [];
+  await assert.rejects(
+    () =>
+      finalizeEnable(
+        f.home,
+        () => {
+          throw new Error("enablePoll failed");
+        },
+        {},
+        (...args: string[]) => {
+          calls.push(args.join(" "));
+          return "";
+        },
+      ),
+    /enablePoll failed/,
+  );
+  assert.deepEqual(calls, []);
+  for (const [name, raw] of Object.entries(before))
+    assert.equal(readFileSync(join(f.sessions, name), "utf8"), raw, name);
+  assert.equal((await barrier(f.state, "1")).sha256, signed.sha256);
+});
+
+test("finalizeEnable skips stop/start entirely when no session needs normalization", async (t) => {
+  const f = sessionFixture(t);
+  // Normalize once, then re-run against an already canonical sessions dir.
+  const firstCalls: string[] = [];
+  const first = await finalizeEnable(f.home, () => {}, {}, (...args: string[]) => {
+    firstCalls.push(args.join(" "));
+    return "";
+  });
+  assert.equal(first, 3);
+  assert.ok(firstCalls.length > 0);
+  const secondCalls: string[] = [];
+  const second = await finalizeEnable(f.home, () => {}, {}, (...args: string[]) => {
+    secondCalls.push(args.join(" "));
+    return "";
+  });
+  assert.equal(second, 0);
+  assert.deepEqual(secondCalls, []);
 });

@@ -322,8 +322,10 @@ await test("двойной тап и двойной open не плодят со�
     assert.equal(first, true);
     assert.equal(second, true);
     assert.equal(states.size, 1);
-    const st1 = await menu.open(11, "111");
-    const st2 = await menu.open(11, "111");
+    assert.equal(await menu.open(11, "111"), true);
+    const st1 = states.get("11:111");
+    assert.equal(await menu.open(11, "111"), true);
+    const st2 = states.get("11:111");
     assert.equal(states.size, 1);
     assert.notEqual(st1, st2);
     // Клавиатуру со старого меню больше не снимают (кнопка — часть rich-текста), но

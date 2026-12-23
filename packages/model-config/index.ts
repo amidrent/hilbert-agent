@@ -282,42 +282,65 @@ export function isHubAllowedProvider(id: unknown): id is HubAllowedProvider {
   );
 }
 
+/** Exact literal env-value class enforced by `check-prod-env.sh` line 73. */
+export function isValidEnvLiteralValue(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    /^[a-zA-Z0-9_.,:@+=/-]+$/u.test(value)
+  );
+}
+
+/**
+ * Exact hub-mode model id rule enforced by `check-prod-env.sh --hub-mode`:
+ * 1..128 chars from the literal id class, never a D-150 banned model.
+ */
+export function isValidHubModelId(id: unknown): boolean {
+  return (
+    typeof id === "string" &&
+    /^[A-Za-z0-9._:/-]{1,128}$/u.test(id) &&
+    !isBannedModel(id)
+  );
+}
+
 /**
  * HTTPS-only endpoint validation matching `check-prod-env.sh --hub-mode`:
- * no credentials, valid DNS/IPv4 host, optional explicit port 1..65535 and path.
+ * no credentials (userinfo), query string, fragment, percent-escapes or
+ * non-literal env characters; raw-host DNS label checks plus full dotted-quad
+ * IPv4 validation so numeric/hex/octal shorthands (`127.1`, `0x7f000001`,
+ * `2130706433`, `0177.0.0.1`) cannot smuggle a URL parser reinterpretation.
  */
 export function isValidHttpsBaseUrl(raw: unknown): boolean {
   if (typeof raw !== "string") return false;
-  const value = raw.trim();
-  if (value !== raw) return false;
-  if (!/^https:\/\/[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:\/.*)?$/u.test(value))
+  if (raw !== raw.trim()) return false;
+  if (!isValidEnvLiteralValue(raw)) return false;
+  if (/[?#%@]/u.test(raw)) return false;
+  const match =
+    /^https:\/\/([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(\/.*)?$/u.exec(raw);
+  if (!match) return false;
+  const host = match[1];
+  const port = match[2] ?? "443";
+  if (host.length > 253) return false;
+  const labels = host.split(".");
+  for (const label of labels) {
+    if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/u.test(label))
+      return false;
+  }
+  const last = labels[labels.length - 1] ?? "";
+  if (/^(?:[0-9]+|0[xX][a-fA-F0-9]*)$/u.test(last)) {
+    const octet = "(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])";
+    if (!new RegExp(`^${octet}(?:\\.${octet}){3}$`, "u").test(host))
+      return false;
+  }
+  const portNumber = Number(port);
+  if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65_535)
     return false;
   try {
-    const url = new URL(value);
+    const url = new URL(raw);
     if (url.protocol !== "https:" || url.username || url.password) return false;
-    if (!url.hostname || url.hostname.includes(":") || url.hostname.includes("["))
-      return false;
-    const labels = url.hostname.split(".");
-    if (url.hostname.length > 253) return false;
-    for (const label of labels) {
-      if (!/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/u.test(label))
-        return false;
-    }
-    const last = labels[labels.length - 1] ?? "";
-    if (/^(?:[0-9]+|0[xX][a-fA-F0-9]*)$/u.test(last)) {
-      const octet = "(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])";
-      if (!new RegExp(`^${octet}(?:\\.${octet}){3}$`, "u").test(url.hostname))
-        return false;
-    }
-    const port = url.port;
-    if (port !== "") {
-      const n = Number(port);
-      if (!Number.isInteger(n) || n < 1 || n > 65_535) return false;
-    }
-    return true;
   } catch {
     return false;
   }
+  return true;
 }
 
 // ── Shared model provider metadata & safe summaries ──────────────────────────
@@ -848,7 +871,11 @@ export async function fetchHttpModelOptions(
   return validCatalogOptions(id, (body as { data: unknown[] }).data);
 }
 
-/** Cheap key validity probe. 401/403 rejects; transient/other outcomes accept. */
+/**
+ * Key validity probe: 2xx confirms the key, 401/403 is an auth rejection (400),
+ * and network/timeout or any other non-2xx status is an upstream error (502).
+ * Error messages are strictly secret-free.
+ */
 export async function checkHttpProviderKey(
   provider: string,
   key: string,
@@ -864,13 +891,23 @@ export async function checkHttpProviderKey(
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(options.timeoutMs ?? FETCH_TIMEOUT_MS),
     });
-  } catch {
-    return { ok: true };
+  } catch (cause) {
+    throw new ModelConfigError(
+      "upstream_error",
+      "couldn't verify provider credentials (network or timeout)",
+      { status: 502, cause },
+    );
   }
   if (response.status === 401 || response.status === 403)
     throw new ModelConfigError(
       "auth_rejected",
       `provider rejected credentials (${response.status})`,
+      { status: 400 },
+    );
+  if (!response.ok)
+    throw new ModelConfigError(
+      "upstream_error",
+      `provider key check failed (HTTP ${response.status})`,
       { status: 502 },
     );
   return { ok: true };

@@ -13,12 +13,15 @@ import { resolve } from "node:path";
 import { verifyTelegramRequest } from "eve/channels/telegram";
 import {
   buildModelConfigView,
+  catalogModelFor,
   checkHttpProviderKey,
   fetchHttpModelOptions,
   HUB_ALLOWED_PROVIDERS,
   isBannedModel,
   isHubAllowedProvider,
+  isValidEnvLiteralValue,
   isValidHttpsBaseUrl,
+  isValidHubModelId,
   ModelConfigError,
   MODEL_PROVIDER_META,
   parseEnvText,
@@ -212,6 +215,22 @@ async function handleCheckKey(
   return Response.json({ ok: true });
 }
 
+function staleSelection(): never {
+  throw new ModelConfigError(
+    "stale_selection",
+    "selected provider or model no longer matches the active configuration",
+    { status: 409 },
+  );
+}
+
+function assertHubKey(raw: string | undefined): string {
+  if (typeof raw !== "string" || raw.trim().length === 0)
+    badRequest("missing_key", "provider API key is required in hub mode");
+  if (!isValidEnvLiteralValue(raw))
+    badRequest("invalid_key", "provider API key has invalid characters");
+  return raw;
+}
+
 async function handleSave(
   body: Record<string, unknown>,
   envPath: string,
@@ -224,6 +243,8 @@ async function handleSave(
   if (typeof body.model !== "string" || !body.model.trim())
     badRequest("invalid_request", "model is required");
   const model = normalizeModel(provider, body.model);
+  if (hubMode && !isValidHubModelId(model))
+    badRequest("invalid_model", "model id is invalid");
   const env = await readCoreEnv(envPath);
 
   const meta = MODEL_PROVIDER_META[provider];
@@ -262,15 +283,78 @@ async function handleSave(
         ? env[meta.baseVar]
         : undefined,
   );
+  const nextEffort =
+    flow === "think" || Object.hasOwn(body, "effort")
+      ? normalizeEffort(body.effort)
+      : undefined;
+  const helperProvided =
+    body.helperModel !== undefined && body.helperModel !== null;
+  const helperValue =
+    typeof body.helperModel === "string" ? body.helperModel.trim() : "";
+  const clearHelper =
+    helperSame ||
+    body.helperModel === null ||
+    (typeof body.helperModel === "string" && helperValue === "");
 
-  if (flow === "model" && provider === "custom" && hubMode) {
-    if (!base || !isValidHttpsBaseUrl(base))
-      badRequest("invalid_base", "custom provider requires a valid https:// base");
-    if (!effectiveKey || !effectiveKey.trim())
-      badRequest("missing_key", "custom provider requires CUSTOM_API_KEY");
+  if (flow === "think") {
+    const currentProvider = (env.MODEL_PROVIDER ?? "opencode").trim();
+    if (hubMode && !isHubAllowedProvider(currentProvider))
+      badRequest(
+        "disallowed_provider",
+        `provider must be one of: ${HUB_ALLOWED_PROVIDERS.join(", ")}`,
+      );
+    const currentRawModel = (env[meta.modelVar] ?? "").trim();
+    const currentModel = catalogModelFor(provider, env) ?? "";
+    if (isBannedModel(currentRawModel) || isBannedModel(currentModel))
+      badRequest("banned_model", "active model is banned (D-150)");
+    const existingHelper = (env.HELPER_MODEL ?? "").trim();
+    if (existingHelper && isBannedModel(existingHelper))
+      badRequest("banned_model", "helper model is banned (D-150)");
+    if (hubMode && existingHelper && !isValidHubModelId(existingHelper))
+      badRequest("invalid_model", "helper model id is invalid");
+    if (currentProvider !== provider || model !== currentModel)
+      staleSelection();
+    if (hubMode) {
+      if (!currentRawModel)
+        badRequest("invalid_model", "active model id is missing");
+      assertHubKey(existingKey);
+      if (provider === "custom") {
+        const fileBase = normalizeBase(
+          "custom",
+          meta.baseVar ? env[meta.baseVar] : undefined,
+        );
+        if (!fileBase || !isValidHttpsBaseUrl(fileBase))
+          badRequest(
+            "invalid_base",
+            "custom provider requires a valid https:// base",
+          );
+      }
+    }
+  } else {
+    if (hubMode) {
+      assertHubKey(effectiveKey);
+      if (provider === "custom") {
+        if (!base || !isValidHttpsBaseUrl(base))
+          badRequest(
+            "invalid_base",
+            "custom provider requires a valid https:// base",
+          );
+      }
+    }
+    if (provider === "custom" && !base)
+      badRequest("base_missing", "CUSTOM_BASE_URL is not set");
+    if (helperValue && isBannedModel(helperValue))
+      badRequest("banned_model", "helper model is banned (D-150)");
+    if (helperValue && hubMode && !isValidHubModelId(helperValue))
+      badRequest("invalid_model", "helper model id is invalid");
+    if (!clearHelper && !helperValue && !providerChanged && hubMode) {
+      const existingHelper = (env.HELPER_MODEL ?? "").trim();
+      if (existingHelper && isBannedModel(existingHelper))
+        badRequest("banned_model", "helper model is banned (D-150)");
+      if (existingHelper && !isValidHubModelId(existingHelper))
+        badRequest("invalid_model", "helper model id is invalid");
+    }
   }
-  if (flow === "model" && provider === "custom" && !base)
-    badRequest("base_missing", "CUSTOM_BASE_URL is not set");
 
   const opencodeProtocol = env.OPENCODE_PROTOCOL;
   if (flow === "model") {
@@ -287,24 +371,12 @@ async function handleSave(
 
   const updates: Record<string, string | null> = {};
   if (flow === "think") {
-    updates.THINKING_EFFORT = normalizeEffort(body.effort);
+    updates.THINKING_EFFORT = nextEffort!;
   } else {
     updates.MODEL_PROVIDER = provider;
     updates[meta.modelVar] = model;
-    if (Object.hasOwn(body, "effort"))
-      updates.THINKING_EFFORT = normalizeEffort(body.effort);
-
-    const helperProvided =
-      body.helperModel !== undefined && body.helperModel !== null;
-    const helperValue =
-      typeof body.helperModel === "string" ? body.helperModel.trim() : "";
-    if (helperValue && isBannedModel(helperValue))
-      badRequest("banned_model", "helper model is banned (D-150)");
-    if (
-      helperSame ||
-      body.helperModel === null ||
-      (typeof body.helperModel === "string" && helperValue === "")
-    ) {
+    if (nextEffort !== undefined) updates.THINKING_EFFORT = nextEffort;
+    if (clearHelper) {
       updates.HELPER_MODEL = null;
     } else if (helperProvided && helperValue) {
       await validateHttpModelSelection(

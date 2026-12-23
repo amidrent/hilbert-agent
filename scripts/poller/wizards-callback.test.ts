@@ -5,13 +5,19 @@ import { syncBuiltinESMExports } from "node:module";
 // (метод + текст/клавиатура) и что записалось в состояние. Сеть и .env подменены:
 // fetch пишет вызовы, состояние сеется напрямую во flows.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, mock } from "node:test";
 
 const home = mkdtempSync(join(tmpdir(), "iva-wizard-cb-"));
 process.env.ASSISTANT_DATA_DIR = home;
+process.env.IVA_ENV_FILE = join(home, "wizard-callback.env");
+writeFileSync(
+  process.env.IVA_ENV_FILE,
+  "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4.1-flash\n",
+  { mode: 0o600 },
+);
 after(() => rmSync(home, { recursive: true, force: true }));
 process.env.AGENT_LANGUAGE = "en";
 process.env.TELEGRAM_BOT_TOKEN = "token";
@@ -34,9 +40,9 @@ const settingsRead = mock.method(
     typeof path === "string" && path.endsWith("/.env")
       ? Promise.resolve(
           options === "utf8"
-            ? "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\n"
+            ? "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4.1-flash\n"
             : Buffer.from(
-                "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\n",
+                "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4.1-flash\n",
               ),
         )
       : originalReadFile(path, options),
@@ -113,7 +119,7 @@ function spy() {
       );
     // Живой каталог моделей провайдера: fetchModelOptions ждёт Response.
     return Promise.resolve(
-      Response.json({ data: [{ id: "deepseek-v4-pro" }] }),
+      Response.json({ data: [{ id: "deepseek-v4.1-flash" }] }),
     );
   };
 }
@@ -267,7 +273,7 @@ test("R8 helper model: full /model path, back button, saved clears helper flag",
     assert.equal(st.helperModel, true);
     assert.deepEqual(
       st.modelOptions.map((m) => m.id),
-      ["deepseek-v4-pro"],
+      ["deepseek-v4.1-flash"],
     );
     assert.match(edits().at(-1)!.keyboard, /iva_model:helper-same/);
     assert.match(edits().at(-1)!.keyboard, /iva_model:back/);
@@ -312,4 +318,72 @@ test("R1 helper back returns to /model and clears helper flag; exit clears it to
   } finally {
     globalThis.fetch = previousFetch!;
   }
+});
+
+test("standalone helper-same deletes HELPER_MODEL from .env and finishes saved", async () => {
+  spy();
+  try {
+    const envPath = process.env.IVA_ENV_FILE!;
+    writeFileSync(
+      envPath,
+      "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4.1-flash\nHELPER_MODEL=kimi-k3\n",
+      { mode: 0o600 },
+    );
+    const { chat, user, st } = seed("models", {
+      provider: "ollama",
+      model: "deepseek-v4.1-flash",
+      helperModel: true,
+    });
+    assert.equal(await tap(chat, user, "iva_model:helper-same"), true);
+    const saved = readFileSync(envPath, "utf8");
+    assert.equal(saved.includes("HELPER_MODEL"), false);
+    assert.match(saved, /OLLAMA_MODEL=deepseek-v4\.1-flash/u);
+    assert.equal(st.step, "saved");
+    assert.equal(st.helperModel, undefined);
+  } finally {
+    if (previousFetch) globalThis.fetch = previousFetch;
+  }
+});
+
+test("D-150 rejects deepseek-v4-pro across runtime resolution, validation and catalog", async () => {
+  const { resolveModelProvider } = await import("#lib/model-provider.ts");
+  const { validateModelSelection } = await import("../lib/model-validation.ts");
+  const { fetchModelOptions } = await import("../lib/model-catalog.ts");
+  for (const banned of [
+    "deepseek-v4-pro",
+    "opencode-go/deepseek-v4-pro",
+    " DeepSeek-V4-Pro ",
+  ]) {
+    assert.throws(
+      () =>
+        resolveModelProvider({
+          MODEL_PROVIDER: "opencode",
+          OPENCODE_MODEL: banned,
+        }),
+      /banned \(D-150\)/u,
+      banned,
+    );
+    await assert.rejects(
+      validateModelSelection({ provider: "opencode", model: banned, key: "k" }),
+      (error: unknown) =>
+        error instanceof Error &&
+        "code" in error &&
+        (error as { code?: unknown }).code === "banned_model",
+      banned,
+    );
+  }
+  const options = await fetchModelOptions("ollama", "k", {
+    fetchFn: async () =>
+      Response.json({
+        data: [
+          { id: "deepseek-v4-pro" },
+          { id: "opencode-go/deepseek-v4-pro" },
+          { id: "deepseek-v4.1-flash" },
+        ],
+      }),
+  });
+  assert.deepEqual(
+    options.map((option) => option.id),
+    ["deepseek-v4.1-flash"],
+  );
 });

@@ -567,10 +567,12 @@ export function normalizeSessionRecordScopeVault(
 /**
  * Rewrites only changed session JSON files under sessionsDir, skipping symlinks and
  * leaving tampered records untouched. Each rewrite is atomic and mode 0600.
+ * With `{ dryRun: true }` it only counts stale files without touching disk.
  */
 export function normalizeSessionVaultsDir(
   sessionsDir: string,
   env: NodeJS.ProcessEnv = process.env,
+  { dryRun = false }: { dryRun?: boolean } = {},
 ): number {
   let dirStat;
   try {
@@ -605,11 +607,20 @@ export function normalizeSessionVaultsDir(
     }
     const result = normalizeSessionRecordInternal(parsed, env);
     if (!result || !result.changed) continue;
+    normalizedCount += 1;
+    if (dryRun) continue;
     const body = JSON.stringify(result.record, null, 2) + (raw.endsWith("\n") ? "\n" : "");
     safeWriteFileAtomic(sessionsDir, name, body);
-    normalizedCount += 1;
   }
   return normalizedCount;
+}
+
+/** True when at least one persisted session would be rewritten by normalization. */
+export function hasStaleSessionVaults(
+  sessionsDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return normalizeSessionVaultsDir(sessionsDir, env, { dryRun: true }) > 0;
 }
 
 function readAttr(principal: AuthPrincipal | null | undefined, key: string): string | undefined {
