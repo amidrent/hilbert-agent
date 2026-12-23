@@ -80,7 +80,7 @@ while IFS= read -r line || [[ -n $line ]]; do
   if [[ $mode != legacy ]]; then
     case $mode:$key in
       poll:TELEGRAM_BOT_TOKEN|*:TELEGRAM_WEBHOOK_SECRET_TOKEN|*:TELEGRAM_ALLOWED_USER_IDS|*:OWNER_USER_ID|*:ASSISTANT_BEARER|*:TELEGRAM_ALLOWED_GROUP_IDS|*:OWNER_FACTORY_GROUP_ID|*:HILBERT_PRIMARY_BOT_ID) ;;
-      core:MODEL_PROVIDER|core:OPENROUTER_MODEL|core:OPENROUTER_API_KEY|core:OPENCODE_MODEL|core:OPENCODE_API_KEY|core:CUSTOM_MODEL|core:CUSTOM_API_KEY|core:CUSTOM_BASE_URL|core:HILBERT_GUEST_MODEL|core:HILBERT_GUEST_PROVIDER|core:HILBERT_GUEST_DAILY_LIMIT|core:SECOND_BRAIN_MCP_URL|core:SECOND_BRAIN_MCP_TOKEN_FILE|core:HQ_RELAY_URL) ;;
+      core:MODEL_PROVIDER|core:OPENROUTER_MODEL|core:OPENROUTER_API_KEY|core:OPENCODE_MODEL|core:OPENCODE_API_KEY|core:CUSTOM_MODEL|core:CUSTOM_API_KEY|core:CUSTOM_BASE_URL|core:THINKING_EFFORT|core:HELPER_MODEL|core:HILBERT_GUEST_MODEL|core:HILBERT_GUEST_PROVIDER|core:HILBERT_GUEST_DAILY_LIMIT|core:SECOND_BRAIN_MCP_URL|core:SECOND_BRAIN_MCP_TOKEN_FILE|core:HQ_RELAY_URL) ;;
       *) fail 'forbidden hub assignment' ;;
     esac
   fi
@@ -114,11 +114,30 @@ if [[ $provider == custom || -v values[CUSTOM_BASE_URL] ]]; then
   valid_https_url "${values[CUSTOM_BASE_URL]:-}" || fail 'missing or invalid HTTPS CUSTOM_BASE_URL'
 fi
 key=${provider^^}_MODEL
-model=${values[$key]:-}
+raw_model=${values[$key]:-}
+if [[ $mode == core ]]; then
+  [[ ${raw_model,,} != deepseek-v4-pro && ${raw_model,,} != opencode-go/deepseek-v4-pro ]] || fail "banned model $key (D-150)"
+fi
+model=$raw_model
 if [[ $provider == opencode ]]; then model=${model#opencode-go/}; fi
 [[ $model =~ ^[a-zA-Z0-9._:/-]+$ ]] || fail "missing or invalid $key"
+if [[ $mode == core ]]; then
+  [[ ${model,,} != deepseek-v4-pro && ${model,,} != opencode-go/deepseek-v4-pro ]] || fail "banned model $key (D-150)"
+fi
 
 if [[ $mode == core ]]; then
+  for banned_key in OPENCODE_MODEL HELPER_MODEL; do
+    if [[ -v values[$banned_key] ]]; then
+      [[ ${values[$banned_key],,} != deepseek-v4-pro && ${values[$banned_key],,} != opencode-go/deepseek-v4-pro ]] || fail "banned $banned_key (D-150)"
+    fi
+  done
+  if [[ -v values[THINKING_EFFORT] && -n ${values[THINKING_EFFORT]} ]]; then
+    [[ ${values[THINKING_EFFORT]} =~ ^(minimal|low|medium|high|xhigh|max)$ ]] || fail 'invalid THINKING_EFFORT'
+  fi
+  if [[ -v values[HELPER_MODEL] && -n ${values[HELPER_MODEL]} ]]; then
+    [[ ${values[HELPER_MODEL]} =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || fail 'invalid HELPER_MODEL'
+    [[ ${values[HELPER_MODEL],,} != deepseek-v4-pro && ${values[HELPER_MODEL],,} != opencode-go/deepseek-v4-pro ]] || fail 'banned HELPER_MODEL (D-150)'
+  fi
   [[ ${values[SECOND_BRAIN_MCP_URL]:-} == http://127.0.0.1:18743/mcp && ${values[HQ_RELAY_URL]:-} == http://127.0.0.1:18742 ]] || fail 'invalid local endpoints'
   sb=$HOME/.config/hilbert-v4/sb-mcp.token
   [[ ${values[SECOND_BRAIN_MCP_TOKEN_FILE]:-} == "$sb" ]] || fail 'invalid MCP credential'

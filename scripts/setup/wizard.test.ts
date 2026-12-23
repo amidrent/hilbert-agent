@@ -78,9 +78,9 @@ function wizard(
       written.push({ ...out });
       return Promise.resolve();
     },
-    ollamaModels: () => Promise.resolve(["deepseek-v4-pro", "qwen3-vl"]),
+    ollamaModels: () => Promise.resolve(["deepseek-v4-flash", "gemma4:31b"]),
     opencodeCheck: () => Promise.resolve(null),
-    opencodeModels: () => Promise.resolve(["deepseek-v4-pro"]),
+    opencodeModels: () => Promise.resolve(["deepseek-v4.1-flash"]),
     openrouterKeyCheck: () => Promise.resolve(null),
     openrouterModelCheck: () => Promise.resolve(null),
     claudeCli: () =>
@@ -120,7 +120,7 @@ const complete: Env = {
   AGENT_LANGUAGE: "en",
   MODEL_PROVIDER: "opencode",
   OPENCODE_API_KEY: "oc-key",
-  OPENCODE_MODEL: "deepseek-v4-pro",
+  OPENCODE_MODEL: "deepseek-v4.1-flash",
   TELEGRAM_BOT_TOKEN: "123:t",
   TELEGRAM_ALLOWED_USER_IDS: "11",
   ASSISTANT_BEARER: BEARER,
@@ -129,7 +129,7 @@ const complete: Env = {
 test("fresh setup in Russian: every step runs in order and the answers are written", async () => {
   const h = wizard({}, [
     "2.", // язык — русский
-    "", // провайдер — Ollama по умолчанию
+    "1", // провайдер — явный opt-in Ollama
     "ollama-key",
     "", // модель
     "", // vision
@@ -189,7 +189,7 @@ test("kept configuration that differs from the file is validated and written", a
   assert.match(h.written[0].ASSISTANT_BEARER, /^[A-Za-z0-9_-]{43}$/u);
   assert.equal(h.validated.length, 1);
   assert.equal(h.validated[0].provider, "opencode");
-  assert.equal(h.validated[0].model, "deepseek-v4-pro");
+  assert.equal(h.validated[0].model, "deepseek-v4.1-flash");
   assert.equal(h.validated[0].key, "oc-key");
   assert.equal(h.validated[0].dataDir, "/data");
   assert.equal(h.validated[0].base, "https://opencode.ai/zen/go/v1");
@@ -237,7 +237,7 @@ test("existingConfiguration: codex needs a login, an empty provider is not ollam
   );
   assert.equal(missing.provModel, "OPENCODE_MODEL");
   assert.equal(missing.isComplete, false);
-  assert.equal(existingConfiguration({}, () => true).prov0, "ollama");
+  assert.equal(existingConfiguration({}, () => true).prov0, "opencode");
 });
 
 test("bearerOf keeps a valid server key and issues a new one otherwise", () => {
@@ -277,8 +277,9 @@ test(`provider menu: the default number picks the current provider back; any cho
     fc.property(fc.option(fc.integer(), { nil: null }), (choice) => {
       const provider = providerFor(choice);
       assert.ok(providers.includes(provider));
-      if (choice === null || choice < 2 || choice > providers.length)
-        assert.equal(provider, "ollama");
+      if (choice === null || choice < 1 || choice > providers.length)
+        assert.equal(provider, "opencode");
+      else assert.equal(provider, providers[choice - 1]);
     }),
     { seed: SEED, numRuns: 300 },
   );

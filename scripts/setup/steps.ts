@@ -147,12 +147,12 @@ async function askOllamaSettings(
     },
   );
   ctx.print(
-    `\n  ${ctx.t("Models available", "Доступно моделей")}: ${models.length}. ${ctx.t("I recommend", "Рекомендую")} ${C.g}deepseek-v4-pro${C.x}.`,
+    `\n  ${ctx.t("Models available", "Доступно моделей")}: ${models.length}. ${ctx.t("I recommend", "Рекомендую")} ${C.g}deepseek-v4-flash${C.x}.`,
   );
   out.OLLAMA_MODEL = await ctx.pickFromList(
     models,
     out.OLLAMA_MODEL,
-    "deepseek-v4-pro",
+    "deepseek-v4-flash",
   );
   ctx.print(
     `\n  ${ctx.t("Vision model (photos)", "Vision-модель (фото)")}: ${ctx.t("describes incoming pictures — the text model above is usually blind.", "описывает входящие картинки — текстовая модель выше обычно их не видит.")} ${ctx.t("I recommend", "Рекомендую")} ${C.g}${CATALOG.ollama.visionDef ?? ""}${C.x}.`,
@@ -185,14 +185,14 @@ async function askOpencodeSettings(
   );
   const models = await ctx.opencodeModels(out.OPENCODE_API_KEY);
   ctx.print(
-    `\n  ${ctx.t("OpenCode Go models", "Модели OpenCode Go")}: ${models.length}. ${ctx.t("I recommend", "Рекомендую")} ${C.g}deepseek-v4-pro${C.x}.`,
+    `\n  ${ctx.t("OpenCode Go models", "Модели OpenCode Go")}: ${models.length}. ${ctx.t("I recommend", "Рекомендую")} ${C.g}deepseek-v4.1-flash${C.x}.`,
   );
   // Strip the stale prefix from older .env files so the current model pre-selects from the bare list.
   const curModel = (out.OPENCODE_MODEL || "").replace(/^opencode-go\//, "");
   out.OPENCODE_MODEL = await ctx.pickFromList(
     models,
     curModel,
-    "deepseek-v4-pro",
+    "deepseek-v4.1-flash",
   );
   ctx.print(
     ctx.t(

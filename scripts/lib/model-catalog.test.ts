@@ -254,8 +254,8 @@ test("both trees answer one .env with one model, blank or padded", () => {
     "",
     "   ",
     "\t\n",
-    "deepseek-v4-pro",
-    "  deepseek-v4-pro  ",
+    "deepseek-v4.1-flash",
+    "  deepseek-v4.1-flash  ",
     "\tglm-5.2\n",
     "opencode-go/glm-5.2",
     "  opencode-go/glm-5.2  ",
@@ -433,7 +433,7 @@ test("property: modelSummary returns a summary or the typed context-window error
           true,
         );
         // Известное имя — известная модель; неизвестное честно названо невалидным.
-        const known = Boolean(catalogProvider(env.MODEL_PROVIDER ?? "ollama"));
+        const known = Boolean(catalogProvider(env.MODEL_PROVIDER ?? "opencode"));
         assert.equal(summary.provider.startsWith("invalid ("), !known);
       },
     ),

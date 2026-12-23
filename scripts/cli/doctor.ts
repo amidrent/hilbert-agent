@@ -553,7 +553,7 @@ async function checkEnvFile(ctx: DoctorContext): Promise<boolean> {
   // и мастер: доктор не может принять имя, которого не примет рантайм (перечень имён
   // сверяет scripts/lib/model-catalog.test.ts с копией в agent/lib/model-provider.ts).
   // Неизвестное значение — отказ, а не диагностика ollama: рантайм на нём не стартует.
-  const rawProvider = ctx.env.MODEL_PROVIDER ?? "ollama";
+  const rawProvider = ctx.env.MODEL_PROVIDER ?? "opencode";
   const provider = catalogProvider(rawProvider);
   if (!provider) {
     ctx.fail(

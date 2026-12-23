@@ -75,8 +75,8 @@ export const COLLEAGUE_ROLE_SPECS: Readonly<
       codex: "gpt-5.5",
       antigravity: "gemini-4-neon",
       openrouter: "anthropic/claude-opus-4.5",
-      ollama: "deepseek-v4-pro",
-      opencode: "deepseek-v4-pro",
+      ollama: "deepseek-v4-flash",
+      opencode: "deepseek-v4.1-flash",
       custom: null,
     },
   },
@@ -101,8 +101,8 @@ export const COLLEAGUE_ROLE_SPECS: Readonly<
       codex: "gpt-5.5",
       claude: "claude-sonnet-5-5",
       antigravity: "gemini-4-neon",
-      opencode: "deepseek-v4-pro",
-      ollama: "deepseek-v4-pro",
+      opencode: "deepseek-v4.1-flash",
+      ollama: "deepseek-v4-flash",
       openrouter: "openai/gpt-5.1",
       custom: null,
     },
@@ -130,8 +130,8 @@ export const COLLEAGUE_ROLE_SPECS: Readonly<
       claude: "claude-sonnet-5-5",
       antigravity: "gemini-4-neon",
       openrouter: "anthropic/claude-sonnet-4.5",
-      ollama: "deepseek-v4-pro",
-      opencode: "deepseek-v4-pro",
+      ollama: "deepseek-v4-flash",
+      opencode: "deepseek-v4.1-flash",
       codex: "gpt-5.5",
       custom: null,
     },
@@ -157,8 +157,8 @@ export const COLLEAGUE_ROLE_SPECS: Readonly<
     recommendedModels: {
       claude: "claude-sonnet-5-5",
       antigravity: "gemini-4-carbon",
-      ollama: "deepseek-v4-pro",
-      opencode: "deepseek-v4-pro",
+      ollama: "deepseek-v4-flash",
+      opencode: "deepseek-v4.1-flash",
       codex: "gpt-5.5",
       openrouter: "openai/gpt-5.1",
       custom: null,
@@ -519,7 +519,7 @@ export function suggestColleagueModel(
   } catch {
     activeProvider = isModelProviderName(env.MODEL_PROVIDER)
       ? env.MODEL_PROVIDER
-      : "ollama";
+      : "opencode";
   }
 
   const spec = COLLEAGUE_ROLE_SPECS[role];
@@ -537,7 +537,7 @@ export function suggestColleagueModel(
 
   const fallbackModel =
     recommendedModelForProvider(role, activeProvider, env) ??
-    MODEL_PROVIDERS.ollama.defaultModel;
+    MODEL_PROVIDERS.opencode.defaultModel;
   return {
     role,
     provider: activeProvider,

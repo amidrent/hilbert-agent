@@ -52,11 +52,11 @@ function runInRepo(script: string, env: Record<string, string>) {
   );
 }
 
-test("model provider selection defaults to Ollama", () => {
+test("model provider selection defaults to OpenCode", () => {
   assert.deepEqual(resolveModelProvider({}), {
-    name: "ollama",
-    model: "deepseek-v4-pro",
-    visionModel: "gemma4:31b",
+    name: "opencode",
+    model: "deepseek-v4.1-flash",
+    visionModel: "qwen3.7-plus",
     compatibleReasoning: true,
   });
 });
@@ -163,8 +163,8 @@ test("every supported provider keeps its own default model", () => {
       (name) => resolveModelProvider({ MODEL_PROVIDER: name }).model,
     ),
     [
-      "deepseek-v4-pro",
-      "deepseek-v4-pro",
+      "deepseek-v4-flash",
+      "deepseek-v4.1-flash",
       "gpt-5.5",
       "claude-fable-5-2",
       "gemini-4-neon",

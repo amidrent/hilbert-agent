@@ -106,7 +106,7 @@ export function rollCallBody(input: {
   readonly arch: string;
   readonly env: Env;
 }): RollCall {
-  const name = input.env.MODEL_PROVIDER ?? "ollama";
+  const name = input.env.MODEL_PROVIDER ?? "opencode";
   const known = Object.hasOwn(CATALOG, name);
   return {
     gap: input.gap,

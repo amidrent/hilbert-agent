@@ -1083,7 +1083,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   // runs before the build, so refusing here costs the user one fetch instead of a build and
   // a health cycle - and finally names the value. `iva update` on the release after this one
   // refuses before even that (scripts/cli/version-update-command.ts).
-  const configured = layout.values.MODEL_PROVIDER ?? "ollama";
+  const configured = layout.values.MODEL_PROVIDER ?? "opencode";
   if (!catalogProvider(configured))
     return refuse(
       `Invalid MODEL_PROVIDER ${JSON.stringify(configured)}; expected one of: ${Object.keys(CATALOG).join(", ")} — run: iva config`,

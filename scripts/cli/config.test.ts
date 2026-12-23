@@ -373,7 +373,7 @@ async function fixtureEnv(provider: string): Promise<string> {
   return [
     `MODEL_PROVIDER=${provider}`,
     "OLLAMA_API_KEY=key",
-    "OLLAMA_MODEL=deepseek-v4-pro",
+    "OLLAMA_MODEL=deepseek-v4-flash",
     "DEEPGRAM_API_KEY=dg",
     "TELEGRAM_BOT_TOKEN=tg",
     "TELEGRAM_ALLOWED_USER_IDS=1",
@@ -500,7 +500,7 @@ test("the setup wizard writes grep without leaking host secrets", async (t) => {
     [
       "2", // Provider (1/2/3/4/5/6) -> OpenCode
       "test-key", // Paste the OpenCode API key
-      "", // Model number -> default (deepseek-v4-pro)
+      "", // Model number -> default (deepseek-v4.1-flash)
       "", // Text protocol -> chat-completions
       "", // Vision model (photos) -> default from the same live list
       "", // Vision protocol -> chat-completions
@@ -570,7 +570,7 @@ test("the setup wizard re-asks on an unstorable answer instead of losing the run
       "2", // Provider (1/2/3/4/5/6) -> OpenCode
       "ab#cd", // Paste the OpenCode API key -> hash: .env cannot hold it, ask again
       "sk-live_ABC-123.xyz", // …and this one both parsers read the same way
-      "", // Model number -> default (deepseek-v4-pro)
+      "", // Model number -> default (deepseek-v4.1-flash)
       "", // Text protocol -> chat-completions
       "", // Vision model (photos) -> default from the same live list
       "", // Vision protocol -> chat-completions

@@ -338,7 +338,7 @@ test("a model is named only as Iva's catalog names it; the default answers for a
     body({ MODEL_PROVIDER: "ollama", OLLAMA_MODEL: " " }).model,
     CATALOG.ollama.def,
   );
-  assert.equal(body({}).provider, "ollama");
+  assert.equal(body({}).provider, "opencode");
   assert.equal(
     body({ MODEL_PROVIDER: "ollama", OLLAMA_MODEL: "http://box:11434/llama" })
       .model,

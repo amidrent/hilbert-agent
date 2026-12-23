@@ -2,7 +2,7 @@
 
   Iva is already configured:
   • Provider: opencode
-  • Model:    deepseek-v4-pro
+  • Model:    deepseek-v4.1-flash
   • Bot:       @ivabot
   • Access:    11,22
   • Deepgram:  multi   ·   TZ: Europe/Berlin

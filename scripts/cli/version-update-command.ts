@@ -331,7 +331,7 @@ export function createVersionUpdateCommand(
     // Без этого префлайта опечатка в MODEL_PROVIDER прогоняла fetch → build → restart →
     // health-fail и возвращала «Couldn't build Iva … Retry: /update» по кругу, ни разу
     // не назвав причину.
-    const configuredProvider = env.MODEL_PROVIDER ?? "ollama";
+    const configuredProvider = env.MODEL_PROVIDER ?? "opencode";
     if (!catalogProvider(configuredProvider))
       return refuse(
         invalidProviderRefusal(text, configuredProvider),

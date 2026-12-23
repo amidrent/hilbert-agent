@@ -191,7 +191,7 @@ export function existingConfiguration(
   existing: Env,
   codexLoggedIn: (existing: Env) => boolean,
 ): ExistingConfiguration {
-  const prov0 = existing.MODEL_PROVIDER ?? "ollama";
+  const prov0 = existing.MODEL_PROVIDER ?? "opencode";
   const cat0 = catalogProvider(prov0);
   return {
     prov0,
@@ -360,7 +360,7 @@ export function providerDefault(prov0: string): string {
 
 /** Провайдер по номеру пункта меню; не пункт меню — Ollama. */
 export function providerFor(choice: number | null): string {
-  return PROVIDER_MENU[(choice ?? 0) - 1] ?? "ollama";
+  return PROVIDER_MENU[(choice ?? 0) - 1] ?? "opencode";
 }
 
 function printProviderMenu(ctx: SetupContext): void {

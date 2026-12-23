@@ -60,6 +60,7 @@ async function sandbox(t: TestContext): Promise<string> {
 
 function completeEnv(): Record<string, string> {
   return {
+    MODEL_PROVIDER: "ollama",
     OLLAMA_API_KEY: "ollama-key",
     OLLAMA_MODEL: "model",
     DEEPGRAM_API_KEY: "deepgram-key",

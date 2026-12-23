@@ -14,11 +14,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { stage, barrier } from "./barrier.ts";
-import { validatePlan, freeze, enablePoll, enableStack } from "./handoff.ts";
+import { validatePlan, freeze, enablePoll, enableStack, finalizeEnable } from "./handoff.ts";
 import { nextAuthority } from "./authority.ts";
 import { bridge, core, mask, masked, mcp, poll, relay, restore, limits } from "./units.ts";
 import { activeReturn } from "./proof.ts";
 import { digest } from "../bundle/release.ts";
+import { buildHilbertScope, scopeAuthAttributes } from "../../../agent/lib/hilbert-scope.ts";
 
 const ops = join(import.meta.dirname, "..");
 function temp(t: TestContext) {
@@ -347,4 +348,114 @@ test("unit limits, diagnostic policy, fail closed outside delegated core", () =>
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /SANDBOX_UNAVAILABLE/);
+});
+
+
+test("stack -> enable keeps barrier_sha256 untouched until enablePoll, then normalizes scoped sessions", async (t) => {
+  const oldMask = process.umask(0o077);
+  t.after(() => {
+    process.umask(oldMask);
+  });
+  const home = temp(t);
+  const state = join(home, ".local/state");
+  const config = join(home, ".config/hilbert-prod");
+  const data = join(state, "hilbert-prod/data");
+  const vault = join(state, "hilbert-prod/vault");
+  const sessions = join(data, "sessions");
+  for (const dir of [config, data, vault, join(state, "hilbert-hq"), sessions])
+    mkdirSync(dir, { recursive: true });
+  write(
+    join(config, "hilbert.env"),
+    [
+      "OWNER_USER_ID=1001",
+      "TELEGRAM_ALLOWED_USER_IDS=1001,2002",
+      "TELEGRAM_ALLOWED_GROUP_IDS=-100555",
+      "",
+    ].join("\n"),
+  );
+  const db = new DatabaseSync(join(data, "turns.sqlite"));
+  db.exec("create table turns(id integer)");
+  db.close();
+  write(join(data, "telegram-offset.json"), { offset: 2 });
+  write(join(data, "telegram-poll-inbox.json"), {
+    schema: "iva-telegram-poll-inbox/v1",
+    entries: {
+      "1:1": {
+        bot_id: "1",
+        update_id: 1,
+        status: "dispatched",
+        received_at: iso(),
+        update: { update_id: 1 },
+      },
+    },
+  });
+
+  const scopeEnv: NodeJS.ProcessEnv = {
+    OWNER_USER_ID: "1001",
+    TELEGRAM_ALLOWED_USER_IDS: "1001,2002",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-100555",
+    ASSISTANT_DATA_DIR: data,
+    ASSISTANT_VAULT_DIR: vault,
+  };
+  const principal = (scope: ReturnType<typeof buildHilbertScope>, botId = "123456") => ({
+    authenticator: "telegram-webhook",
+    principalType: scope.role === "group" ? "user" : "user",
+    issuer: scope.role === "group" ? `telegram:${scope.chatId}` : "telegram",
+    principalId: scope.role === "group"
+      ? `telegram:${scope.chatId}:${scope.userId}`
+      : `telegram:${scope.userId}`,
+    attributes: {
+      ...scopeAuthAttributes(scope),
+      user_id: scope.userId,
+      chat_id: scope.chatId,
+      chat_type: scope.role === "group" ? "supergroup" : "private",
+      bot_id: botId,
+    },
+  });
+  const authWith = (scope: ReturnType<typeof buildHilbertScope>, source: string) => {
+    const p = principal(scope);
+    p.attributes = { ...p.attributes, hilbert_scope_vault: source };
+    return { initiator: p, current: p };
+  };
+  const ownerScope = buildHilbertScope("owner", "1001", "1001", scopeEnv);
+  const guestScope = buildHilbertScope("guest_dm", "2002", "2002", scopeEnv);
+  const groupScope = buildHilbertScope("group", "-100555", "7777", scopeEnv, true);
+  const ownerSource = "/source-host/srv/iva/vault";
+  const guestSource = "/source-host/srv/iva/data/scopes/dm-2002";
+  const groupSource = "/source-host/srv/iva/data/scopes/group--100555";
+  write(join(sessions, "iva_owner.json"), { id: "iva_owner", auth: authWith(ownerScope, ownerSource) });
+  write(join(sessions, "iva_guest.json"), { id: "iva_guest", auth: authWith(guestScope, guestSource) });
+  write(join(sessions, "iva_group.json"), { id: "iva_group", auth: authWith(groupScope, groupSource) });
+  const tamperedRaw = JSON.stringify({
+    id: "iva_tampered",
+    auth: authWith(ownerScope, "/source-host/srv/iva/vault/../vault"),
+  });
+  writeFileSync(join(sessions, "iva_tampered.json"), tamperedRaw, { mode: 0o644 });
+
+  // Stack phase signs the barrier over the destination state, including sessions.
+  const signed = await barrier(state, "1");
+  let shaBeforeEnablePoll: string | null = null;
+  const normalized = await finalizeEnable(
+    home,
+    async () => {
+      // Simulates the enable-phase checkState()/guard() immediately before enablePoll().
+      shaBeforeEnablePoll = (await barrier(state, "1")).sha256;
+    },
+    { PATH: process.env.PATH },
+  );
+  assert.equal(shaBeforeEnablePoll, signed.sha256);
+  assert.equal(normalized, 3);
+
+  const read = (name: string) => JSON.parse(readFileSync(join(sessions, name), "utf8"));
+  assert.equal(read("iva_owner.json").auth.current.attributes.hilbert_scope_vault, vault);
+  assert.equal(
+    read("iva_guest.json").auth.current.attributes.hilbert_scope_vault,
+    join(data, "scopes/dm-2002"),
+  );
+  assert.equal(
+    read("iva_group.json").auth.current.attributes.hilbert_scope_vault,
+    join(data, "scopes/group--100555"),
+  );
+  assert.equal(readFileSync(join(sessions, "iva_tampered.json"), "utf8"), tamperedRaw);
+  assert.notEqual((await barrier(state, "1")).sha256, signed.sha256);
 });

@@ -192,7 +192,7 @@ test("REPAIR1: unset provider uses the model runtime default", (t) => {
     if (before === undefined) delete process.env.MODEL_PROVIDER;
     else process.env.MODEL_PROVIDER = before;
   });
-  assert.equal(modelAuthFailure({ statusCode: 401 }), "ollama");
+  assert.equal(modelAuthFailure({ statusCode: 401 }), "opencode");
 });
 test("REPAIR1: API key explanation in both languages", () => {
   assert.match(

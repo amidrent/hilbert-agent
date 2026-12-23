@@ -8,7 +8,7 @@ import { resolveOpenCodeProtocol } from "@iva/opencode-protocol";
 // регистр, пустая строка) валит старт с перечнем принятых имён вместо того, чтобы
 // подставить конфигурацию ollama под чужим именем: иначе клиент ходит к одному
 // провайдеру, а имя, reasoning и учёт токенов живут от другого (issue #161).
-// ОТСУТСТВИЕ переменной — не опечатка, а дефолт: ollama, как было всегда.
+// ОТСУТСТВИЕ переменной — не опечатка, а дефолт: opencode.
 // Нормализации нет намеренно: `.trim().toLowerCase()` принял бы значение, которого нет
 // ни в одном мастере, и вернул бы ту же расходящуюся правду под другим соусом.
 //
@@ -60,9 +60,9 @@ export const MODEL_PROVIDERS = {
   ollama: {
     modelVar: "OLLAMA_MODEL",
     defaultHelperModel: null,
-    defaultModel: "deepseek-v4-pro",
+    defaultModel: "deepseek-v4-flash",
     compatibleReasoning: true,
-    // 15.10.2026, Ollama Cloud: deepseek-v4-pro/v4.1-flash принимают reasoning_content
+    // 15.10.2026, Ollama Cloud: deepseek-v4-flash/v4.1-flash принимают reasoning_content
     // после инструмента (200 с полем и без); ответное reasoning SDK возвращает этим полем.
     replaysReasoning: true,
     toolNameMax: TOOL_NAME_MAX,
@@ -77,7 +77,7 @@ export const MODEL_PROVIDERS = {
   opencode: {
     modelVar: "OPENCODE_MODEL",
     defaultHelperModel: null,
-    defaultModel: "deepseek-v4-pro",
+    defaultModel: "deepseek-v4.1-flash",
     compatibleReasoning: true,
     // 15.10.2026, Go chat/completions: все 16 проверенных моделей принимают возврат (200).
     // DeepSeek в thinking mode требует его (#296); Responses исключён в provider.ts.
@@ -270,7 +270,7 @@ function visionModelFor(
 export function resolveModelProvider(
   env: Env = process.env,
 ): ModelProviderSelection {
-  const raw = env.MODEL_PROVIDER ?? "ollama";
+  const raw = env.MODEL_PROVIDER ?? "opencode";
   if (!(MODEL_PROVIDER_NAMES as readonly string[]).includes(raw))
     throw new Error(invalidModelProviderMessage(raw));
 

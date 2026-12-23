@@ -12,6 +12,7 @@ import {
 } from "../poll-fence/preflight.ts";
 import { probeCoreReadiness } from "../poll-fence/readiness.ts";
 import { readRegularFile } from "../poll-fence/files.ts";
+import { normalizeSessionVaultsDir } from "../../../agent/lib/hilbert-scope.ts";
 import { barrier, stage } from "./barrier.ts";
 import {
   fresh,
@@ -138,6 +139,25 @@ export function enablePoll(check: () => void, run = ctl, install = () => {}) {
   run("enable", poll);
   check();
   run("start", poll);
+}
+export async function finalizeEnable(
+  home: string,
+  enable: () => void | Promise<void>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
+  await enable();
+  const config = join(home, ".config/hilbert-prod");
+  const state = join(home, ".local/state");
+  const coreEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ...(await load(join(config, "hilbert.env"))),
+    ASSISTANT_DATA_DIR: join(state, "hilbert-prod/data"),
+    ASSISTANT_VAULT_DIR: join(state, "hilbert-prod/vault"),
+  };
+  return normalizeSessionVaultsDir(
+    join(state, "hilbert-prod/data/sessions"),
+    coreEnv,
+  );
 }
 async function main() {
   process.umask(0o077);
@@ -354,17 +374,19 @@ async function main() {
       poll,
       p.unit_sha256[poll],
     );
-  enablePoll(guard, ctl, () => {
-    const path = join(home, ".config/systemd/user", poll),
-      signed = join(root, "ops/hilbert/units", poll);
-    if (!reverse && !existsSync(path))
-      writeFileSync(path, readFileSync(signed), { flag: "wx" });
-    requireOK(
-      digest(path) === (reverse ? p.unit_sha256[poll] : digest(signed)),
-      "wrong poll unit",
-    );
-  });
-  return { started: true };
+  const normalized_sessions = await finalizeEnable(home, () =>
+    enablePoll(guard, ctl, () => {
+      const path = join(home, ".config/systemd/user", poll),
+        signed = join(root, "ops/hilbert/units", poll);
+      if (!reverse && !existsSync(path))
+        writeFileSync(path, readFileSync(signed), { flag: "wx" });
+      requireOK(
+        digest(path) === (reverse ? p.unit_sha256[poll] : digest(signed)),
+        "wrong poll unit",
+      );
+    }),
+  );
+  return { started: true, normalized_sessions };
 }
 if (import.meta.main) {
   try {

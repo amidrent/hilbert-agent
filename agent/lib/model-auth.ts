@@ -29,7 +29,7 @@ function record(value: unknown): Record<string, unknown> {
 export function modelAuthProvider(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const provider = env.MODEL_PROVIDER ?? "ollama";
+  const provider = env.MODEL_PROVIDER ?? "opencode";
   return Object.hasOwn(PROVIDERS, provider) ? provider : "custom";
 }
 

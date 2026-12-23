@@ -103,14 +103,13 @@ export const CATALOG: Record<string, ProviderCatalogEntry> = {
     baseVar: null,
     keyVar: "OLLAMA_API_KEY",
     modelVar: "OLLAMA_MODEL",
-    def: "deepseek-v4-pro",
+    def: "deepseek-v4-flash",
     visionVar: "OLLAMA_VISION_MODEL",
     visionDef: "gemma4:31b",
     // Mirrors the live GET /models list (checked 2026-07-28). Ollama Cloud retires tags without
     // notice — gemma3:12b went 410 on 2026-07-15 — so keep only IDs seen in the live response.
     // kimi-k3 is billed as "extra usage" on top of the plan (402 with an empty extra balance).
     models: [
-      "deepseek-v4-pro",
       "deepseek-v4-flash",
       "kimi-k3",
       "glm-5.2",
@@ -126,14 +125,13 @@ export const CATALOG: Record<string, ProviderCatalogEntry> = {
     baseVar: null,
     keyVar: "OPENCODE_API_KEY",
     modelVar: "OPENCODE_MODEL",
-    def: "deepseek-v4-pro",
+    def: "deepseek-v4.1-flash",
     // Живая проверка 2026-08-18: qwen3.7-plus отдаёт чистое описание, minimax-m3 подмешивает
     // в него <think>, gpt-5.6-luna отвечает 400. Список моделей картинки не гарантирует.
     visionVar: "OPENCODE_VISION_MODEL",
     visionDef: "qwen3.7-plus",
     // Mirrors OPENCODE_MODELS in scripts/setup/network.ts (bare IDs, no "opencode-go/" prefix).
     models: [
-      "deepseek-v4-pro",
       "deepseek-v4-flash",
       "deepseek-v4.1-flash",
       "kimi-k3",

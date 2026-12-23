@@ -59,7 +59,6 @@ const OPENROUTER_BASE = "https://openrouter.ai/api/v1";
 // "opencode-go/": ровно его ждёт /v1 в теле запроса (с префиксом отвечает "Model ... is not
 // supported"). Мастер берёт живой список из GET /models; этот — только запасной без сети.
 export const OPENCODE_MODELS = [
-  "deepseek-v4-pro",
   "deepseek-v4-flash",
   "deepseek-v4.1-flash",
   "kimi-k3",

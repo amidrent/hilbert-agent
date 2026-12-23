@@ -125,7 +125,7 @@ test("all four roles (Critic, Programmer, Researcher, Secretary) resolve in Russ
     assert.ok(spec.instructions.length > 20);
     const suggestion = suggestColleagueModel(role, {
       MODEL_PROVIDER: "ollama",
-      OLLAMA_MODEL: "deepseek-v4-pro",
+      OLLAMA_MODEL: "deepseek-v4-flash",
       OPENROUTER_API_KEY: "or-key",
     });
     assert.equal(suggestion.role, role);
@@ -158,7 +158,7 @@ test("withColleagueModel updates provider/model across every MODEL_PROVIDER_NAME
     botId: "222222222",
     role: "critic",
     provider: "ollama",
-    model: "deepseek-v4-pro",
+    model: "deepseek-v4-flash",
   });
   for (const provider of MODEL_PROVIDER_NAMES) {
     const model = `test-model-${provider}`;

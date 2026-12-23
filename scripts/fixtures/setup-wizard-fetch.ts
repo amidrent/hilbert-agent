@@ -15,7 +15,7 @@ globalThis.fetch = (input): Promise<Response> => {
         Response.json({ error: "invalid key" }, { status: 401 }),
       );
     return Promise.resolve(
-      Response.json({ data: [{ id: "deepseek-v4-pro" }] }),
+      Response.json({ data: [{ id: "deepseek-v4.1-flash" }] }),
     );
   }
   if (url.includes("api.deepgram.com/v1/projects")) {

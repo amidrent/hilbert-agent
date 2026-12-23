@@ -31,7 +31,7 @@ export function modelSummary(env: Env = process.env): {
   // Строгое совпадение, как в рантайме (agent/lib/model-provider.ts): привести здесь
   // регистр или обрезать пробелы значило бы назвать провайдера, на котором агент даже
   // не стартует. Неизвестное имя показываем тем же словом, что и /menu → Статус.
-  const id = env.MODEL_PROVIDER ?? "ollama";
+  const id = env.MODEL_PROVIDER ?? "opencode";
   const known = Boolean(catalogProvider(id)) && Object.hasOwn(PROVIDERS, id);
   const label = known ? PROVIDERS[id] : `invalid (${id})`;
   const model = known ? (catalogModel(id, env) ?? "?") : "?";

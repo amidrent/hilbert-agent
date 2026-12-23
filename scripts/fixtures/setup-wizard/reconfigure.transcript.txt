@@ -2,7 +2,7 @@
 
   Iva is already configured:
   • Provider: opencode
-  • Model:    deepseek-v4-pro
+  • Model:    deepseek-v4.1-flash
   • Bot:       @ivabot
   • Access:    11,22
   • Deepgram:  multi   ·   TZ: Europe/Berlin
@@ -26,19 +26,19 @@
   Paste the OpenCode API key [oc-key…(keep)]: ⏎
   checking… ok
 
-  OpenCode Go models: 1. I recommend deepseek-v4-pro.
-    1. deepseek-v4-pro  ★
+  OpenCode Go models: 1. I recommend deepseek-v4.1-flash.
+    1. deepseek-v4.1-flash  ★
 
   Model number [1]: ⏎
 Choose each model's protocol from https://opencode.ai/docs/go/#endpoints. /messages is unsupported.
   OPENCODE_PROTOCOL (chat-completions / responses) [chat-completions]: ⏎
 Vision fallback: choose an image-capable model and its documented wire. The old qwen3.7-plus default now uses unsupported /messages.
-    1. deepseek-v4-pro
+    1. deepseek-v4.1-flash
 
   Model number [1]: ⏎
   OPENCODE_VISION_PROTOCOL (chat-completions / responses; /messages unsupported) [chat-completions]: ⏎
-  → model: deepseek-v4-pro
-  → vision: deepseek-v4-pro
+  → model: deepseek-v4.1-flash
+  → vision: deepseek-v4.1-flash
   Don't inflate the context window: compaction computes its threshold from it; an inflated window risks overflow.
 
   Step 2/5: Deepgram — voice and video transcription (optional)
@@ -87,6 +87,6 @@ Vision fallback: choose an image-capable model and its documented wire. The old 
 
   ────────────────────────────────────────────
   ✓ Ready — settings validated for apply
-  Provider: opencode · Model: deepseek-v4-pro · Voice: off (/menu → Voice) · Bot: @ivabot
+  Provider: opencode · Model: deepseek-v4.1-flash · Voice: off (/menu → Voice) · Bot: @ivabot
   Access: 11,22 · TZ: Europe/Berlin · vault: vault · lang: en
   ────────────────────────────────────────────

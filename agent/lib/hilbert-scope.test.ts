@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,15 +25,20 @@ import {
   projectSkillForHilbertScope,
   grantGroupAccess,
   grantGuestAccess,
+  isCanonicalCrossHostScopeVault,
   isNonOwnerAuth,
   isToolAllowedForHilbertScope,
   mentionsHilbertName,
+  normalizePersistedScopeVault,
+  normalizeSessionRecordScopeVault,
+  normalizeSessionVaultsDir,
   recordGroupContextMessage,
   resetGroupContextForTests,
   resolveActionPrincipalFromAuth,
   resolveDeliveryAudienceFromAuth,
   resolveScopeFromAuth,
   resolveTelegramAccess,
+  resolveVerifiedScopeFromAuth,
   revokeGroupAccess,
   revokeGuestAccess,
   sandboxBinding,
@@ -472,4 +487,221 @@ void test("accepts pre-0.3.2 persisted initiator only with a fully verified matc
   assert.equal(resolveDeliveryAudienceFromAuth({ initiator: partialInit, current }, env), "unknown");
   // Negative: mismatched scopeId fails closed even for legacy initiator.
   assert.equal(resolveDeliveryAudienceFromAuth({ initiator: legacyGuestInit, current }, env), "unknown");
+});
+
+
+void test("canonical cross-host scope vaults normalize in memory, containers and bare principals", (t) => {
+  const { env, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const ownerScope = buildHilbertScope("owner", "1001", "1001", env);
+  const guestScope = buildHilbertScope("guest_dm", "2002", "2002", env);
+  const groupScope = buildHilbertScope("group", "-100555", "7777", env, true);
+  const cases = [
+    [ownerScope, "/source-host/srv/iva/vault"],
+    [guestScope, "/source-host/srv/iva/data/scopes/dm-2002"],
+    [groupScope, "/source-host/srv/iva/data/scopes/group--100555"],
+  ] as const;
+  for (const [scope, sourceVault] of cases) {
+    const dest = scope.vaultDir;
+    const basePrincipal = makeAuth(scope, "123456").current!;
+    const principal = (vault: string) => ({
+      ...basePrincipal,
+      attributes: { ...basePrincipal.attributes, hilbert_scope_vault: vault },
+    });
+    const container = { initiator: principal(sourceVault), current: principal(sourceVault) };
+    assert.equal(isCanonicalCrossHostScopeVault(sourceVault, scope, env), true, sourceVault);
+    const verified = resolveVerifiedScopeFromAuth(container, env);
+    assert.ok(verified, scope.role);
+    assert.equal(verified.vaultDir, dest, scope.role);
+
+    const normalized = normalizePersistedScopeVault(container, env) as typeof container;
+    assert.ok(normalized, scope.role);
+    assert.equal(normalized.current.attributes.hilbert_scope_vault, dest, scope.role);
+    assert.equal(normalized.initiator.attributes.hilbert_scope_vault, dest, scope.role);
+    // Original persisted attributes are not mutated in place.
+    assert.equal(container.current.attributes.hilbert_scope_vault, sourceVault);
+
+    const bare = normalizePersistedScopeVault(principal(sourceVault), env) as ReturnType<typeof principal>;
+    assert.ok(bare, `${scope.role} bare`);
+    assert.equal(bare.attributes.hilbert_scope_vault, dest, `${scope.role} bare`);
+
+    const record = {
+      id: "iva_test",
+      status: "idle",
+      auth: container,
+      pendingTurns: [
+        { id: "pt_container", auth: container },
+        { id: "pt_bare", auth: principal(sourceVault) },
+      ],
+    };
+    const normalizedRecord = normalizeSessionRecordScopeVault(record, env) as any;
+    assert.ok(normalizedRecord, `${scope.role} record`);
+    assert.equal(normalizedRecord.auth.current.attributes.hilbert_scope_vault, dest);
+    assert.equal(normalizedRecord.pendingTurns[0].auth.current.attributes.hilbert_scope_vault, dest);
+    assert.equal(normalizedRecord.pendingTurns[1].auth.attributes.hilbert_scope_vault, dest);
+  }
+});
+
+void test("cross-host vault normalization fails closed on traversal, cross-scope or tampered identity", (t) => {
+  const { env, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const ownerScope = buildHilbertScope("owner", "1001", "1001", env);
+  const guestScope = buildHilbertScope("guest_dm", "2002", "2002", env);
+  const groupScope = buildHilbertScope("group", "-100555", "7777", env, true);
+  const withVault = (scope: HilbertScope, vault: string) => {
+    const base = makeAuth(scope, "123456").current!;
+    return {
+      initiator: null,
+      current: { ...base, attributes: { ...base.attributes, hilbert_scope_vault: vault } },
+    };
+  };
+  const badOwner = [
+    "/source-host/vault/../vault",
+    "/source-host/./vault",
+    "/source-host/scopes/dm-2002/vault",
+    "relative/vault",
+    "/source-host/other",
+    "/source-host/vault\0x",
+    "/source-host//vault",
+    "/source-host/vault/",
+  ];
+  for (const vault of badOwner) {
+    assert.equal(isCanonicalCrossHostScopeVault(vault, ownerScope, env), false, vault);
+    assert.equal(resolveVerifiedScopeFromAuth(withVault(ownerScope, vault), env), null, vault);
+    assert.equal(normalizePersistedScopeVault(withVault(ownerScope, vault), env), null, vault);
+  }
+  // Guest claiming owner path or wrong dm id; group claiming wrong group id.
+  for (const vault of [
+    "/source-host/srv/iva/vault",
+    "/source-host/srv/iva/data/scopes/dm-2003",
+    "/source-host/srv/iva/data/scopes/group--100555",
+    "/source-host/srv/iva/data/scopes/dm-2002/..",
+  ]) {
+    assert.equal(isCanonicalCrossHostScopeVault(vault, guestScope, env), false, vault);
+    assert.equal(normalizePersistedScopeVault(withVault(guestScope, vault), env), null, vault);
+  }
+  for (const vault of [
+    "/source-host/srv/iva/data/scopes/group--100555/../../vault",
+    "/source-host/srv/iva/data/scopes/group--100556",
+    "/source-host/srv/iva/data/scopes/dm-2002",
+  ]) {
+    assert.equal(isCanonicalCrossHostScopeVault(vault, groupScope, env), false, vault);
+    assert.equal(normalizePersistedScopeVault(withVault(groupScope, vault), env), null, vault);
+  }
+  // Non-vault identity tampering is rejected even with a canonical cross-host path.
+  const guestAuth = withVault(guestScope, "/source-host/data/scopes/dm-2002");
+  (guestAuth.current.attributes as Record<string, unknown>).hilbert_role = "owner";
+  assert.equal(normalizePersistedScopeVault(guestAuth, env), null);
+  const missingVault = withVault(guestScope, "/source-host/data/scopes/dm-2002");
+  delete (missingVault.current.attributes as Record<string, unknown>).hilbert_scope_vault;
+  assert.equal(normalizePersistedScopeVault(missingVault, env), null);
+  // A record with one tampered pending auth fails closed as a whole.
+  const good = withVault(groupScope, "/source-host/data/scopes/group--100555");
+  assert.equal(
+    normalizeSessionRecordScopeVault(
+      { auth: good, pendingTurns: [{ auth: good }, { auth: withVault(groupScope, "/source-host/vault") }] },
+      env,
+    ),
+    null,
+  );
+  assert.equal(normalizePersistedScopeVault(null, env), null);
+});
+
+void test("normalizeSessionVaultsDir rewrites only changed files atomically 0600, skips symlinks and tampered records", (t) => {
+  const { env, dir, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const sessionsDir = join(env.ASSISTANT_DATA_DIR!, "sessions");
+  mkdirSync(sessionsDir, { recursive: true });
+  const ownerScope = buildHilbertScope("owner", "1001", "1001", env);
+  const guestScope = buildHilbertScope("guest_dm", "2002", "2002", env);
+  const groupScope = buildHilbertScope("group", "-100555", "7777", env, true);
+  const authWithVault = (scope: HilbertScope, vault: string) => {
+    const base = makeAuth(scope, "123456").current!;
+    return {
+      initiator: null,
+      current: { ...base, attributes: { ...base.attributes, hilbert_scope_vault: vault } },
+    };
+  };
+  const writeSession = (name: string, record: unknown, mode = 0o600): string => {
+    const file = join(sessionsDir, name);
+    writeFileSync(file, JSON.stringify(record, null, 2), { mode });
+    return file;
+  };
+  const ownerSource = "/source-host/srv/iva/vault";
+  const guestSource = "/source-host/srv/iva/data/scopes/dm-2002";
+  const groupSource = "/source-host/srv/iva/data/scopes/group--100555";
+  const ownerBasePrincipal = makeAuth(ownerScope, "123456").current!;
+  const ownerBare = {
+    ...ownerBasePrincipal,
+    attributes: { ...ownerBasePrincipal.attributes, hilbert_scope_vault: ownerSource },
+  };
+  const ownerFile = writeSession("iva_owner.json", {
+    id: "iva_owner",
+    auth: authWithVault(ownerScope, ownerSource),
+    pendingTurns: [{ id: "pt1", auth: ownerBare }],
+  });
+  const guestFile = writeSession("iva_guest.json", {
+    id: "iva_guest",
+    auth: authWithVault(guestScope, guestSource),
+  });
+  const groupFile = writeSession("iva_group.json", {
+    id: "iva_group",
+    auth: authWithVault(groupScope, groupSource),
+    pendingTurns: [{ id: "pt2", auth: authWithVault(groupScope, groupSource) }],
+  });
+  const unchangedRaw = JSON.stringify({ id: "iva_current", auth: authWithVault(ownerScope, ownerScope.vaultDir) }, null, 2);
+  const unchangedFile = join(sessionsDir, "iva_current.json");
+  writeFileSync(unchangedFile, unchangedRaw, { mode: 0o644 });
+  const tamperedRaw = JSON.stringify(
+    { id: "iva_tampered", auth: authWithVault(ownerScope, "/source-host/vault/../vault") },
+    null,
+    2,
+  );
+  const tamperedFile = join(sessionsDir, "iva_tampered.json");
+  writeFileSync(tamperedFile, tamperedRaw, { mode: 0o644 });
+  const tamperedPendingRaw = JSON.stringify(
+    {
+      id: "iva_tampered_pending",
+      auth: authWithVault(ownerScope, ownerSource),
+      pendingTurns: [{ id: "bad", auth: authWithVault(guestScope, "/source-host/vault") }],
+    },
+    null,
+    2,
+  );
+  const tamperedPendingFile = join(sessionsDir, "iva_tampered_pending.json");
+  writeFileSync(tamperedPendingFile, tamperedPendingRaw, { mode: 0o644 });
+  const external = join(dir, "outside.json");
+  writeFileSync(external, JSON.stringify({ id: "iva_symlink", auth: authWithVault(ownerScope, ownerSource) }, null, 2));
+  const linkFile = join(sessionsDir, "iva_symlink.json");
+  symlinkSync(external, linkFile);
+  const externalBefore = readFileSync(external, "utf8");
+  writeFileSync(join(sessionsDir, "notes.txt"), "not a session");
+
+  const normalized = normalizeSessionVaultsDir(sessionsDir, env);
+  assert.equal(normalized, 3);
+  for (const [file, scope] of [
+    [ownerFile, ownerScope],
+    [guestFile, guestScope],
+    [groupFile, groupScope],
+  ] as const) {
+    assert.equal(statSync(file).mode & 0o777, 0o600, file);
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(parsed.auth.current.attributes.hilbert_scope_vault, scope.vaultDir, file);
+    if (file === ownerFile)
+      assert.equal(parsed.pendingTurns[0].auth.attributes.hilbert_scope_vault, scope.vaultDir);
+    if (file === groupFile)
+      assert.equal(parsed.pendingTurns[0].auth.current.attributes.hilbert_scope_vault, scope.vaultDir);
+  }
+  assert.equal(readFileSync(unchangedFile, "utf8"), unchangedRaw);
+  assert.equal(statSync(unchangedFile).mode & 0o777, 0o644);
+  assert.equal(readFileSync(tamperedFile, "utf8"), tamperedRaw);
+  assert.equal(statSync(tamperedFile).mode & 0o777, 0o644);
+  assert.equal(readFileSync(tamperedPendingFile, "utf8"), tamperedPendingRaw);
+  assert.equal(lstatSync(linkFile).isSymbolicLink(), true);
+  assert.equal(readFileSync(external, "utf8"), externalBefore);
+  assert.deepEqual(
+    readdirSync(sessionsDir).filter((name) => name.includes(".tmp.")),
+    [],
+  );
+  assert.equal(normalizeSessionVaultsDir(sessionsDir, env), 0);
 });

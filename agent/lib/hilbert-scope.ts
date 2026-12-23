@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { acquireLock, releaseLock } from "./json-store.ts";
 import { safePath, safeReadFileUtf8, safeWriteFileAtomic } from "./safe-fs.ts";
-import { join, resolve, sep } from "node:path";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import type { AgentConfig, AuthPrincipal, SessionAuthContext } from "eve";
 import { resolveVaultDir } from "@iva/vault-dir";
 import { botIdFromToken, validTelegramBotId } from "../../packages/telegram-bots/index.ts";
@@ -417,6 +418,200 @@ export function scopeAuthAttributes(scope: HilbertScope): Record<string, string>
   });
 }
 
+const ABSOLUTE_POSIX_PATH_RE = /^\/[^\0]+$/u;
+
+function hasCanonicalPosixSegments(path: string): boolean {
+  if (!ABSOLUTE_POSIX_PATH_RE.test(path)) return false;
+  for (const part of path.split("/").slice(1)) {
+    if (part === "" || part === "." || part === "..") return false;
+  }
+  return true;
+}
+
+/** True only when storedVault is a canonical absolute path for this scope's cross-host suffix. */
+export function isCanonicalCrossHostScopeVault(
+  storedVault: unknown,
+  scope: HilbertScope,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (typeof storedVault !== "string" || !hasCanonicalPosixSegments(storedVault)) return false;
+  if (scope.role === "owner") {
+    const base = basename(resolvedOwnerVault(env));
+    return base.length > 0 && !storedVault.includes("/scopes/") &&
+      storedVault.endsWith(`/${base}`);
+  }
+  if (scope.role === "guest_dm")
+    return storedVault.endsWith(`/scopes/dm-${scope.userId}`);
+  return storedVault.endsWith(`/scopes/group-${scope.chatId}`);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAuthPrincipalShape(value: Record<string, unknown>): value is Record<string, unknown> & AuthPrincipal {
+  return isPlainRecord(value.attributes) &&
+    typeof value.authenticator === "string" &&
+    typeof value.principalId === "string";
+}
+
+function normalizedPrincipal(
+  principal: AuthPrincipal,
+  scope: HilbertScope,
+): AuthPrincipal | null {
+  if (!isPlainRecord(principal.attributes)) return null;
+  const writeVault =
+    principal.authenticator === "telegram-webhook" ||
+    Object.hasOwn(principal.attributes, "hilbert_scope_vault");
+  return {
+    ...principal,
+    attributes: writeVault
+      ? { ...principal.attributes, hilbert_scope_vault: scope.vaultDir }
+      : { ...principal.attributes },
+  };
+}
+
+/**
+ * Verifies a persisted auth container or bare principal and rewrites ONLY the vault path to
+ * the current host's canonical path for that exact live scope. Returns null fail-closed.
+ */
+export function normalizePersistedScopeVault(
+  auth: SessionAuthContext | AuthPrincipal | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): SessionAuthContext | AuthPrincipal | null {
+  if (!isPlainRecord(auth)) return null;
+  if (isAuthPrincipalShape(auth)) {
+    const scope = auth.authenticator === "telegram-webhook"
+      ? telegramScope(auth, env, false)
+      : verifiedPrincipal(auth, env, false);
+    if (!scope) return null;
+    return normalizedPrincipal(auth, scope);
+  }
+  if (!("initiator" in auth) && !("current" in auth)) return null;
+  const container = auth as SessionAuthContext;
+  const scope = resolveVerifiedScopeFromAuth(container, env);
+  if (!scope) return null;
+  const initiator = container.initiator == null
+    ? container.initiator
+    : normalizedPrincipal(container.initiator, scope);
+  const current = container.current == null
+    ? container.current
+    : normalizedPrincipal(container.current, scope);
+  if ((container.initiator != null && !initiator) ||
+      (container.current != null && !current)) return null;
+  return {
+    ...container,
+    initiator: initiator ?? null,
+    current: current ?? null,
+  };
+}
+
+function normalizeSessionRecordInternal(
+  record: unknown,
+  env: NodeJS.ProcessEnv,
+): { readonly record: Record<string, unknown>; readonly changed: boolean } | null {
+  if (!isPlainRecord(record)) return null;
+  let changed = false;
+  const out: Record<string, unknown> = { ...record };
+  if (Object.hasOwn(out, "auth") && out.auth != null) {
+    const normalized = normalizePersistedScopeVault(
+      out.auth as SessionAuthContext | AuthPrincipal,
+      env,
+    );
+    if (!normalized) return null;
+    if (JSON.stringify(normalized) !== JSON.stringify(out.auth)) {
+      out.auth = normalized;
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(out, "pendingTurns") && out.pendingTurns !== undefined) {
+    if (!Array.isArray(out.pendingTurns)) return null;
+    let invalid = false;
+    let turnsChanged = false;
+    const turns = out.pendingTurns.map((entry) => {
+      if (invalid || !isPlainRecord(entry) || !Object.hasOwn(entry, "auth") || entry.auth == null)
+        return entry;
+      const normalized = normalizePersistedScopeVault(
+        entry.auth as SessionAuthContext | AuthPrincipal,
+        env,
+      );
+      if (!normalized) {
+        invalid = true;
+        return entry;
+      }
+      if (JSON.stringify(normalized) !== JSON.stringify(entry.auth)) {
+        turnsChanged = true;
+        return { ...entry, auth: normalized };
+      }
+      return entry;
+    });
+    if (invalid) return null;
+    if (turnsChanged) {
+      out.pendingTurns = turns;
+      changed = true;
+    }
+  }
+  return { record: out, changed };
+}
+
+/** Normalizes one persisted session record; invalid/tampered auth returns null fail-closed. */
+export function normalizeSessionRecordScopeVault(
+  record: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> | null {
+  const result = normalizeSessionRecordInternal(record, env);
+  if (!result) return null;
+  return result.changed ? result.record : (record as Record<string, unknown>);
+}
+
+/**
+ * Rewrites only changed session JSON files under sessionsDir, skipping symlinks and
+ * leaving tampered records untouched. Each rewrite is atomic and mode 0600.
+ */
+export function normalizeSessionVaultsDir(
+  sessionsDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  let dirStat;
+  try {
+    dirStat = lstatSync(sessionsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 0;
+  let normalizedCount = 0;
+  for (const name of readdirSync(sessionsDir).sort()) {
+    if (!name.endsWith(".json")) continue;
+    const file = join(sessionsDir, name);
+    let stat;
+    try {
+      stat = lstatSync(file);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    const result = normalizeSessionRecordInternal(parsed, env);
+    if (!result || !result.changed) continue;
+    const body = JSON.stringify(result.record, null, 2) + (raw.endsWith("\n") ? "\n" : "");
+    safeWriteFileAtomic(sessionsDir, name, body);
+    normalizedCount += 1;
+  }
+  return normalizedCount;
+}
+
 function readAttr(principal: AuthPrincipal | null | undefined, key: string): string | undefined {
   const val = principal?.attributes?.[key];
   return typeof val === "string" ? val : undefined;
@@ -471,14 +666,25 @@ function telegramScope(
   if (!scope || a.hilbert_role !== scope.role ||
       (!legacyInitiator && a.hilbert_delivery_audience !== scope.deliveryAudience)) return null;
   const expected = scopeAuthAttributes(scope);
+  // Every non-vault Hilbert attribute must be present and match the live scope exactly.
+  for (const [key, value] of Object.entries(expected)) {
+    if (key === "hilbert_scope_vault") continue;
+    if (legacyInitiator &&
+        (key === "hilbert_action_principal" || key === "hilbert_delivery_audience")) continue;
+    if (a[key] !== value) return null;
+  }
   for (const key of Object.keys(a)) {
-    if (key.startsWith("hilbert_") && key !== "hilbert_action_principal" &&
-        (!Object.hasOwn(expected, key) || a[key] !== expected[key])) return null;
+    if (key.startsWith("hilbert_") && key !== "hilbert_scope_vault" &&
+        !Object.hasOwn(expected, key)) return null;
   }
   // A colleague route can only attenuate a human owner's group turn, never elevate it.
   if (!legacyInitiator && a.hilbert_action_principal !== scope.actionPrincipal &&
       !(group && a.hilbert_action_principal === "owner" && p.principalType === "user" &&
         isOwnerUserId(userId, env) && !isPrimaryBot(p, env) && env.HILBERT_SANDBOX_SCOPED_AUTH !== "1")) return null;
+  // A migrated session may carry the canonical vault path of its source host. Accept it
+  // in memory only when the suffix is canonical for this exact scope; normalize later on disk.
+  if (a.hilbert_scope_vault !== expected.hilbert_scope_vault &&
+      !isCanonicalCrossHostScopeVault(a.hilbert_scope_vault, scope, env)) return null;
   return scope;
 }
 

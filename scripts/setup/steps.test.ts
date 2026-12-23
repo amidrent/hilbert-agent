@@ -59,9 +59,9 @@ function makeContext(overrides: Partial<SetupContext> = {}): SetupContext {
       reasoningLevels: [],
     }),
     writeEnv: async () => undefined,
-    ollamaModels: async () => ["deepseek-v4-pro", "deepseek-v4-flash"],
+    ollamaModels: async () => ["deepseek-v4-flash", "gemma4:31b"],
     opencodeCheck: async () => null,
-    opencodeModels: async () => ["deepseek-v4-pro"],
+    opencodeModels: async () => ["deepseek-v4.1-flash"],
     openrouterKeyCheck: async () => null,
     openrouterModelCheck: async () => null,
     claudeCli: async () => readyClaude,
@@ -99,8 +99,8 @@ test("шаг провайдера: happy — ключ, модель и vision п
   // Ключ проверен живым списком моделей: validator вернул null, а не отказ.
   assert.deepEqual(captured, [null]);
   assert.equal(s.out.OLLAMA_API_KEY, "ollama-key");
-  assert.equal(s.out.OLLAMA_MODEL, "deepseek-v4-pro");
-  assert.equal(s.out.OLLAMA_VISION_MODEL, "deepseek-v4-pro");
+  assert.equal(s.out.OLLAMA_MODEL, "deepseek-v4-flash");
+  assert.equal(s.out.OLLAMA_VISION_MODEL, "gemma4:31b");
   assert.equal(s.out.OLLAMA_CONTEXT_WINDOW, "131072");
 });
 
@@ -420,16 +420,16 @@ test("шаг записи .env: happy — ключ провайдера дохо
     {
       MODEL_PROVIDER: "ollama",
       OLLAMA_API_KEY: "ollama-key",
-      OLLAMA_MODEL: "deepseek-v4-pro",
+      OLLAMA_MODEL: "deepseek-v4-flash",
     },
     {},
   );
   await writeSetupEnv(s, ctx, false);
   assert.equal(validated.length, 1);
-  assert.equal(validated[0], "ollama/deepseek-v4-pro");
+  assert.equal(validated[0], "ollama/deepseek-v4-flash");
   assert.equal(written.length, 1);
   assert.equal(written[0].OLLAMA_API_KEY, "ollama-key");
-  assert.equal(written[0].OLLAMA_MODEL, "deepseek-v4-pro");
+  assert.equal(written[0].OLLAMA_MODEL, "deepseek-v4-flash");
 });
 
 test("шаг записи .env: failure — отказ проверки модели роняет шаг, файл не пишется", async () => {

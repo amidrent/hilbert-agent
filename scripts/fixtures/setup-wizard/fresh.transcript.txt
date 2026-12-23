@@ -18,25 +18,25 @@
     5) Antigravity (Gemini subscription via ACP) — antigravity.google (official agy CLI signed in on this server, no API key)
     6) OpenRouter — https://openrouter.ai (one key → 300+ models, pay-as-you-go)
     7) Custom — your own OpenAI-compatible endpoint (proxy, vLLM, LiteLLM, a vendor plan)
-  Provider (1/2/3/4/5/6/7) [1]: 2⏎
+  Provider (1/2/3/4/5/6/7) [2]: 2⏎
 
   OpenCode key: https://opencode.ai/auth (subscribe to Go → copy the API key).
   Paste the OpenCode API key: oc-key-123456⏎
   checking… ok
 
-  OpenCode Go models: 1. I recommend deepseek-v4-pro.
-    1. deepseek-v4-pro  ★
+  OpenCode Go models: 1. I recommend deepseek-v4.1-flash.
+    1. deepseek-v4.1-flash  ★
 
   Model number [1]: ⏎
 Choose each model's protocol from https://opencode.ai/docs/go/#endpoints. /messages is unsupported.
   OPENCODE_PROTOCOL (chat-completions / responses) [chat-completions]: ⏎
 Vision fallback: choose an image-capable model and its documented wire. The old qwen3.7-plus default now uses unsupported /messages.
-    1. deepseek-v4-pro
+    1. deepseek-v4.1-flash
 
   Model number [1]: ⏎
   OPENCODE_VISION_PROTOCOL (chat-completions / responses; /messages unsupported) [chat-completions]: ⏎
-  → model: deepseek-v4-pro
-  → vision: deepseek-v4-pro
+  → model: deepseek-v4.1-flash
+  → vision: deepseek-v4.1-flash
   Don't inflate the context window: compaction computes its threshold from it; an inflated window risks overflow.
 
   Step 2/5: Deepgram — voice and video transcription (optional)
@@ -90,6 +90,6 @@ Vision fallback: choose an image-capable model and its documented wire. The old 
 
   ────────────────────────────────────────────
   ✓ Ready — settings validated for apply
-  Provider: opencode · Model: deepseek-v4-pro · Voice: off (/menu → Voice) · Bot: @ivabot
+  Provider: opencode · Model: deepseek-v4.1-flash · Voice: off (/menu → Voice) · Bot: @ivabot
   Access: 42 · TZ: Asia/Almaty · vault: vault · lang: en
   ────────────────────────────────────────────
