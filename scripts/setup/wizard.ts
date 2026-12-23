@@ -358,7 +358,7 @@ export function providerDefault(prov0: string): string {
   return String(Math.max(0, PROVIDER_MENU.indexOf(prov0)) + 1);
 }
 
-/** Провайдер по номеру пункта меню; не пункт меню — Ollama. */
+/** Провайдер по номеру пункта меню; не пункт меню — OpenCode. */
 export function providerFor(choice: number | null): string {
   return PROVIDER_MENU[(choice ?? 0) - 1] ?? "opencode";
 }

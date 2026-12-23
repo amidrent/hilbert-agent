@@ -479,7 +479,7 @@ void test("think save validates active selection and hub invariants without touc
   }
 });
 
-void test("hub save parity: accepted saves pass check-prod-env.sh --hub-mode and rejected saves leave file byte-for-byte", async (t) => {
+function hubFixture(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), "model-config-hub-check-"));
   const config = join(home, ".config/hilbert-prod");
   const tokens = join(home, ".config/hilbert-v4");
@@ -545,7 +545,102 @@ void test("hub save parity: accepted saves pass check-prod-env.sh --hub-mode and
     return jsonResponse({}, 500);
   });
 
+  return { envPath, runCheck };
+}
+
+const think = {
+  action: "save",
+  flow: "think",
+  provider: "opencode",
+  model: "deepseek-v4.1-flash",
+  effort: "high",
+};
+const switchToRouter = {
+  action: "save",
+  flow: "model",
+  provider: "openrouter",
+  model: "openai/gpt-5.1",
+  key: "or-key",
+};
+const invalidBase = "CUSTOM_BASE_URL=http://127.0.0.1:8080\n";
+for (const { name, drift, body, code } of [
+  {
+    name: "think cannot default a missing provider to opencode",
+    drift: (env: string) => env.replace("MODEL_PROVIDER=opencode\n", ""),
+    body: think, code: "disallowed_provider",
+  },
+  {
+    name: "think cannot substitute the catalog default for a prefix-only active model",
+    drift: (env: string) => env.replace("deepseek-v4.1-flash", "opencode-go/"),
+    body: think, code: "invalid_model",
+  },
+  {
+    name: "switching to OpenRouter cannot retain a banned OPENCODE_MODEL",
+    drift: (env: string) => env.replace("deepseek-v4.1-flash", "deepseek-v4-pro"),
+    body: switchToRouter, code: "banned_model",
+  },
+  {
+    name: "think cannot retain an insecure inactive custom base",
+    drift: (env: string) => env + invalidBase,
+    body: think, code: "invalid_base",
+  },
+  {
+    name: "model switch cannot retain an insecure inactive custom base",
+    drift: (env: string) => env + invalidBase,
+    body: switchToRouter, code: "invalid_base",
+  },
+  {
+    name: "model switch cannot retain an invalid thinking effort",
+    drift: (env: string) => env + "THINKING_EFFORT=turbo\n",
+    body: switchToRouter, code: "invalid_effort",
+  },
+]) {
+  void test(`hub save parity: ${name}`, async (t) => {
+    const { envPath, runCheck } = hubFixture(t);
+    assert.equal(runCheck().status, 0);
+    const before = drift(readFileSync(envPath, "utf8"));
+    writeFileSync(envPath, before);
+    assert.equal(runCheck().status, 1);
+    const res = await call(body);
+    assert.equal(res.status, 400, res.text);
+    assert.equal(res.json.code, code);
+    assert.equal(res.json.ok, false);
+    assert.equal(readFileSync(envPath, "utf8"), before);
+  });
+}
+
+void test("hub save cannot build a missing file from process.env", async (t) => {
+  const { dir } = fixture(t, "");
+  const missing = join(dir, "missing.env");
+  process.env.IVA_ENV_FILE = missing;
+  process.env.HILBERT_HUB_MODE = "1";
+  const network = t.mock.method(globalThis, "fetch", async () => jsonResponse({}));
+  const res = await call(switchToRouter);
+  assert.equal(res.status, 400);
+  assert.equal(res.json.code, "invalid_request");
+  assert.equal(network.mock.callCount(), 0);
+  assert.throws(() => statSync(missing), { code: "ENOENT" });
+});
+
+void test("hub save parity: provider switch can remove a banned helper and clear invalid effort", async (t) => {
+  const { envPath, runCheck } = hubFixture(t);
+  const initial = readFileSync(envPath, "utf8");
+  writeFileSync(envPath, initial + "HELPER_MODEL=deepseek-v4-pro\nTHINKING_EFFORT=turbo\n");
+  assert.equal(runCheck().status, 1);
+  const res = await call({ ...switchToRouter, effort: null });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.ok, true);
+  assert.doesNotMatch(readFileSync(envPath, "utf8"), /^(HELPER_MODEL|THINKING_EFFORT)=/mu);
+  assert.equal(runCheck().status, 0);
+});
+
+void test("hub save parity: accepted saves pass check-prod-env.sh --hub-mode and rejected saves leave file byte-for-byte", async (t) => {
+  const { envPath, runCheck } = hubFixture(t);
+  const initial = readFileSync(envPath, "utf8").replace("deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash");
+  writeFileSync(envPath, initial + "THINKING_EFFORT=turbo\n");
+  assert.equal(runCheck().status, 1);
   const accepted = [
+    think,
     {
       action: "save",
       flow: "model",
@@ -554,14 +649,7 @@ void test("hub save parity: accepted saves pass check-prod-env.sh --hub-mode and
       helperSame: true,
       effort: "high",
     },
-    {
-      action: "save",
-      flow: "model",
-      provider: "openrouter",
-      model: "openai/gpt-5.1",
-      key: "or-key",
-      effort: "low",
-    },
+    { ...switchToRouter, effort: "low" },
     {
       action: "save",
       flow: "model",
@@ -582,6 +670,7 @@ void test("hub save parity: accepted saves pass check-prod-env.sh --hub-mode and
   for (const body of accepted) {
     const res = await call(body);
     assert.equal(res.status, 200, res.text);
+    assert.equal(res.json.ok, true);
     const check = runCheck();
     assert.equal(check.status, 0, `${JSON.stringify(body)}: ${check.stdout}${check.stderr}`);
   }

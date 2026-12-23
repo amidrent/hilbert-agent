@@ -71,19 +71,39 @@ export function mountProof(raw) {
   check(!raw.includes('//deleted') && !raw.includes('(deleted)'), 'deleted mount detected');
 }
 
+// DelegateSubgroup=main leaves the service's own cgroup.procs empty.
+// Validate the whole subtree before accepting any listener candidate.
+export function readCgroupPids(cgroupDir) {
+  const pids = new Set();
+  function visit(dir) {
+    const procs = join(dir, 'cgroup.procs');
+    check(lstatSync(procs).isFile(), 'invalid cgroup.procs');
+    for (const pid of text(procs).match(/\S+/gu) ?? []) {
+      check(/^[1-9]\d*$/u.test(pid), 'invalid cgroup PID');
+      pids.add(pid);
+    }
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) visit(join(dir, entry.name));
+    }
+  }
+  check(lstatSync(cgroupDir).isDirectory(), 'invalid service cgroup');
+  visit(cgroupDir);
+  check(pids.size > 0, 'empty service cgroup');
+  return [...pids];
+}
+
 // MainPID can be the outer bwrap supervisor. Check its namespace and the
 // actual listener in its service cgroup; a different process on the port is not proof.
 function checkListener(unit, port) {
   mountProof(text(`/proc/${unit.MainPID}/mountinfo`));
   const group = unit.ControlGroup;
-  check(group?.startsWith('/') && !group.includes('..'), 'missing service cgroup');
-  const pids = text(join('/sys/fs/cgroup', group, 'cgroup.procs')).trim().split(/\s+/u);
+  check(group?.startsWith('/') && !group.includes('..') && /[^/.]/u.test(group), 'missing service cgroup');
+  const pids = readCgroupPids(join('/sys/fs/cgroup', group));
   const address = '0100007F:' + port.toString(16).toUpperCase().padStart(4, '0');
   const sockets = text('/proc/net/tcp').trim().split('\n').map((line) => line.trim().split(/\s+/u))
     .filter((fields) => fields[1] === address && fields[3] === '0A');
   check(sockets.length === 1 && /^\d+$/u.test(sockets[0][9]), `:${port}: expected one loopback listener`);
   for (const pid of pids) {
-    check(/^[1-9]\d*$/u.test(pid), 'invalid cgroup PID');
     try {
       const dir = `/proc/${pid}/fd`;
       const ownsSocket = readdirSync(dir).some((fd) => {

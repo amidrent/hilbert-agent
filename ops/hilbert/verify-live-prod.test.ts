@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -32,6 +32,7 @@ const gate = await import(`data:text/javascript;base64,${Buffer.from(source).toS
   parseFields(raw: string, separator: string): Fields;
   unitProof(name: string, state: Fields): void;
   mountProof(raw: string): void;
+  readCgroupPids(cgroupDir: string): string[];
   envProof(home: string, core: Fields, poll: Fields, disk: Fields, pollDisk?: Fields | null): Owner;
   splitEnvMode(core: Fields, poll: Fields): boolean;
   runtimeRoot(home: string, core: Fields, poll: Fields): string;
@@ -76,6 +77,47 @@ void test("fails on a deleted mount anywhere, including unrelated mounts after t
   assert.throws(() => gate.mountProof(""), /mountinfo/u);
   for (const path of ["/other//deleted", "/agy//deleted", "/oauth\\040(deleted)"])
     assert.throws(() => gate.mountProof(valid + `55 32 8:1 ${path} /run/other ro - ext4 /dev/root rw\n`), /deleted mount/u);
+});
+
+function cgroup(dir: string, pids: string) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "cgroup.procs"), pids);
+  return dir;
+}
+
+void test("unified service cgroup provides listener candidates directly", (t) => {
+  const root = cgroup(temp(t), "41\n42\n");
+  assert.deepEqual(gate.readCgroupPids(root), ["41", "42"]);
+});
+
+void test("delegated service cgroup includes main and nested subgroups under an empty parent", (t) => {
+  const root = cgroup(temp(t), "");
+  const main = cgroup(join(root, "main"), "51\n52\n");
+  cgroup(join(main, "worker"), "53\n");
+  assert.deepEqual(gate.readCgroupPids(root), ["51", "52", "53"]);
+});
+
+void test("empty service cgroup subtree fails closed", (t) => {
+  const root = cgroup(temp(t), "");
+  cgroup(join(root, "main"), "\n");
+  assert.throws(() => gate.readCgroupPids(root), /empty service cgroup/u);
+});
+
+void test("invalid cgroup PID fails closed even after a valid candidate", (t) => {
+  const root = cgroup(temp(t), "41\n");
+  for (const token of ["0", "01", "-1", "42x"]) {
+    cgroup(join(root, "main"), `42\n${token}\n`);
+    assert.throws(() => gate.readCgroupPids(root), /invalid cgroup PID/u, token);
+  }
+});
+
+void test("symlinked subgroups cannot supply PIDs from outside the service cgroup", (t) => {
+  const root = cgroup(temp(t), "");
+  const outside = cgroup(temp(t), "999\n");
+  symlinkSync(outside, join(root, "other"));
+  assert.throws(() => gate.readCgroupPids(root), /empty service cgroup/u);
+  cgroup(join(root, "main"), "51\n");
+  assert.deepEqual(gate.readCgroupPids(root), ["51"]);
 });
 
 function environment(t: TestContext, { provider, model }: Route = neon) {

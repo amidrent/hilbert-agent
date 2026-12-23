@@ -87,17 +87,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function requireHubProvider(raw: string | undefined) {
+  if (!isHubAllowedProvider(raw))
+    badRequest(
+      "disallowed_provider",
+      `provider must be one of: ${HUB_ALLOWED_PROVIDERS.join(", ")}`,
+    );
+  return raw;
+}
+
 function assertProvider(
   raw: unknown,
   hubMode: boolean,
 ): ModelProviderId {
   if (typeof raw !== "string" || !raw)
     badRequest("invalid_request", "provider is required");
-  if (hubMode && !isHubAllowedProvider(raw))
-    badRequest(
-      "disallowed_provider",
-      `provider must be one of: ${HUB_ALLOWED_PROVIDERS.join(", ")}`,
-    );
+  if (hubMode) return requireHubProvider(raw);
   if (!Object.hasOwn(MODEL_PROVIDER_META, raw))
     badRequest("unsupported_provider", "unknown provider");
   if (!["opencode", "openrouter", "custom"].includes(raw))
@@ -231,6 +236,44 @@ function assertHubKey(raw: string | undefined): string {
   return raw;
 }
 
+// Unlike catalogModelFor, a save must never infer a missing active model.
+function hubActiveModel(provider: ModelProviderId, raw: string): string {
+  const model = normalizeModel(provider, raw);
+  if (isBannedModel(model))
+    badRequest("banned_model", "active model is banned (D-150)");
+  if (!isValidEnvLiteralValue(raw) || !isValidHubModelId(model))
+    badRequest("invalid_model", "active model id is invalid");
+  return model;
+}
+
+// check-prod-env.sh --hub-mode checks retained settings as well as the
+// selected provider. Validate the resulting map so a save can repair drift.
+function assertHubPostSaveParity(postEnv: EnvValues): void {
+  const provider = requireHubProvider(postEnv.MODEL_PROVIDER);
+  const meta = MODEL_PROVIDER_META[provider];
+  assertHubKey(meta.keyVar ? postEnv[meta.keyVar] : undefined);
+  if (
+    (provider === "custom" || Object.hasOwn(postEnv, "CUSTOM_BASE_URL")) &&
+    !isValidHttpsBaseUrl(postEnv.CUSTOM_BASE_URL)
+  )
+    badRequest("invalid_base", "CUSTOM_BASE_URL must be a valid https:// base");
+  hubActiveModel(provider, postEnv[meta.modelVar] ?? "");
+
+  if (Object.hasOwn(postEnv, "OPENCODE_MODEL")) {
+    if (isBannedModel(postEnv.OPENCODE_MODEL))
+      badRequest("banned_model", "OpenCode model is banned (D-150)");
+    if (!isValidEnvLiteralValue(postEnv.OPENCODE_MODEL))
+      badRequest("invalid_model", "OpenCode model id is invalid");
+  }
+  const helper = postEnv.HELPER_MODEL;
+  if (helper && isBannedModel(helper))
+    badRequest("banned_model", "helper model is banned (D-150)");
+  if (helper && (!isValidEnvLiteralValue(helper) || !isValidHubModelId(helper)))
+    badRequest("invalid_model", "helper model id is invalid");
+  if (postEnv.THINKING_EFFORT && !CANONICAL_EFFORTS.has(postEnv.THINKING_EFFORT))
+    badRequest("invalid_effort", "invalid THINKING_EFFORT");
+}
+
 async function handleSave(
   body: Record<string, unknown>,
   envPath: string,
@@ -245,7 +288,9 @@ async function handleSave(
   const model = normalizeModel(provider, body.model);
   if (hubMode && !isValidHubModelId(model))
     badRequest("invalid_model", "model id is invalid");
-  const env = await readCoreEnv(envPath);
+  if (hubMode && !existsSync(envPath))
+    badRequest("invalid_request", "hub configuration file is missing");
+  const env = hubMode ? await readEnvValues(envPath) : await readCoreEnv(envPath);
 
   const meta = MODEL_PROVIDER_META[provider];
   const previousProvider = (env.MODEL_PROVIDER ?? "").trim();
@@ -297,39 +342,21 @@ async function handleSave(
     (typeof body.helperModel === "string" && helperValue === "");
 
   if (flow === "think") {
-    const currentProvider = (env.MODEL_PROVIDER ?? "opencode").trim();
-    if (hubMode && !isHubAllowedProvider(currentProvider))
-      badRequest(
-        "disallowed_provider",
-        `provider must be one of: ${HUB_ALLOWED_PROVIDERS.join(", ")}`,
-      );
+    const currentProvider = hubMode
+      ? requireHubProvider(previousProvider)
+      : (env.MODEL_PROVIDER ?? "opencode").trim();
+    if (currentProvider !== provider) staleSelection();
     const currentRawModel = (env[meta.modelVar] ?? "").trim();
-    const currentModel = catalogModelFor(provider, env) ?? "";
-    if (isBannedModel(currentRawModel) || isBannedModel(currentModel))
-      badRequest("banned_model", "active model is banned (D-150)");
-    const existingHelper = (env.HELPER_MODEL ?? "").trim();
-    if (existingHelper && isBannedModel(existingHelper))
-      badRequest("banned_model", "helper model is banned (D-150)");
-    if (hubMode && existingHelper && !isValidHubModelId(existingHelper))
-      badRequest("invalid_model", "helper model id is invalid");
-    if (currentProvider !== provider || model !== currentModel)
-      staleSelection();
-    if (hubMode) {
-      if (!currentRawModel)
-        badRequest("invalid_model", "active model id is missing");
-      assertHubKey(existingKey);
-      if (provider === "custom") {
-        const fileBase = normalizeBase(
-          "custom",
-          meta.baseVar ? env[meta.baseVar] : undefined,
-        );
-        if (!fileBase || !isValidHttpsBaseUrl(fileBase))
-          badRequest(
-            "invalid_base",
-            "custom provider requires a valid https:// base",
-          );
-      }
+    const currentModel = hubMode
+      ? hubActiveModel(provider, currentRawModel)
+      : catalogModelFor(provider, env);
+    if (!hubMode) {
+      if (isBannedModel(currentRawModel) || isBannedModel(currentModel))
+        badRequest("banned_model", "active model is banned (D-150)");
+      if (isBannedModel(env.HELPER_MODEL))
+        badRequest("banned_model", "helper model is banned (D-150)");
     }
+    if (model !== currentModel) staleSelection();
   } else {
     if (hubMode) {
       assertHubKey(effectiveKey);
@@ -347,13 +374,6 @@ async function handleSave(
       badRequest("banned_model", "helper model is banned (D-150)");
     if (helperValue && hubMode && !isValidHubModelId(helperValue))
       badRequest("invalid_model", "helper model id is invalid");
-    if (!clearHelper && !helperValue && !providerChanged && hubMode) {
-      const existingHelper = (env.HELPER_MODEL ?? "").trim();
-      if (existingHelper && isBannedModel(existingHelper))
-        badRequest("banned_model", "helper model is banned (D-150)");
-      if (existingHelper && !isValidHubModelId(existingHelper))
-        badRequest("invalid_model", "helper model id is invalid");
-    }
   }
 
   const opencodeProtocol = env.OPENCODE_PROTOCOL;
@@ -401,6 +421,14 @@ async function handleSave(
     }
   }
 
+  if (hubMode) {
+    const postEnv = { ...env };
+    for (const [key, value] of Object.entries(updates)) {
+      if (value === null) delete postEnv[key];
+      else postEnv[key] = value;
+    }
+    assertHubPostSaveParity(postEnv);
+  }
   await upsertEnv(envPath, updates);
   const freshEnv = existsSync(envPath)
     ? await readEnvValues(envPath)
@@ -432,16 +460,12 @@ export async function handleTelegramModelConfigRequest(
   try {
     const action = parsed.action;
     if (action === "get") return await handleGet(envPath, hubMode);
+    if (action === "save") return await handleSave(parsed, envPath, hubMode);
     const env = await readCoreEnv(envPath);
     if (action === "list-models")
       return await handleListModels(parsed, env, hubMode);
     if (action === "check-key")
       return await handleCheckKey(parsed, env, hubMode);
-    if (action === "save") {
-      // Re-read through the file-only path: the fallback process.env snapshot is
-      // only for a missing file and must not resurrect deleted keys after a save.
-      return await handleSave(parsed, envPath, hubMode);
-    }
     return errorResponse(400, "invalid_action", "unknown action");
   } catch (error) {
     if (error instanceof ModelConfigError) {
